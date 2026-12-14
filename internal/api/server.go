@@ -92,6 +92,7 @@ func (s *Server) Router() http.Handler {
 	r.Get("/api/public-project/{id}/task/{taskId}/description", s.handlePublicTaskDescription)
 	r.Get("/api/calendar-feed/{token}/calendar.ics", s.handleCalendarICS)
 	r.Put("/api/upload/*", s.handleUpload)
+	r.Get("/api/upload/*", s.handleObjectGet)
 	r.Get("/api/asset/{id}", s.handleAsset)
 
 	// Auth endpoints share the identity loader so get-session and the

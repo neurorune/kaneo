@@ -79,6 +79,29 @@ func (s *Server) verifiedUploadKey(r *http.Request) (string, bool) {
 }
 
 // handleUpload accepts the raw PUT body for a presigned object key.
+// handleObjectGet serves avatar objects at a stable, non-expiring URL.
+// Only the avatars/ namespace is exposed; task images use /api/asset/{id} and
+// project backgrounds use /api/project/{id}/background.
+func (s *Server) handleObjectGet(w http.ResponseWriter, r *http.Request) {
+	key := strings.TrimPrefix(r.URL.Path, "/api/upload/")
+	if !strings.HasPrefix(key, "avatars/") {
+		httpx.WriteError(w, httpx.NotFound("Object not found"))
+		return
+	}
+	data, err := s.getObject(key)
+	if err != nil {
+		httpx.WriteError(w, httpx.NotFound("Object not found"))
+		return
+	}
+	ct := mime.TypeByExtension(filepath.Ext(key))
+	if ct == "" {
+		ct = http.DetectContentType(data)
+	}
+	w.Header().Set("Content-Type", ct)
+	w.Header().Set("Cache-Control", "public, max-age=3600")
+	w.Write(data)
+}
+
 func (s *Server) handleUpload(w http.ResponseWriter, r *http.Request) {
 	key, ok := s.verifiedUploadKey(r)
 	if !ok {
@@ -385,8 +408,9 @@ func (s *Server) handleUploadAvatar(w http.ResponseWriter, r *http.Request) {
 		httpx.WriteError(w, httpx.Internal("Could not store avatar"))
 		return
 	}
-	_, _ = s.Pool.Exec(r.Context(), `update "user" set image=$2, updated_at=now() where id=$1`, u.ID, s.presign(key))
-	httpx.WriteJSON(w, 200, map[string]any{"url": s.presign(key), "contentType": ct})
+	stable := "/api/upload/" + key
+	_, _ = s.Pool.Exec(r.Context(), `update "user" set image=$2, updated_at=now() where id=$1`, u.ID, stable)
+	httpx.WriteJSON(w, 200, map[string]any{"url": stable, "contentType": ct})
 }
 
 func (s *Server) handleDeleteAvatar(w http.ResponseWriter, r *http.Request) {
