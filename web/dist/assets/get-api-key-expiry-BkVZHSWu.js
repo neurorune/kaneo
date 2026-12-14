@@ -1,0 +1,1 @@
+function e(e,t=Date.now()){if(!e)return{status:`never`};let n=new Date(e);return{status:n.getTime()<=t?`expired`:`active`,date:n}}export{e as t};

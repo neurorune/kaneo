@@ -1,0 +1,8 @@
+/kaneo
+/kaneo-*
+/data/
+*.log
+*.tmp
+.env
+.env.*
+!.env.example

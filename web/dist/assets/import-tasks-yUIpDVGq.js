@@ -1,0 +1,1 @@
+import{i as e,t}from"./src-CScAwNMn.js";async function n(n,r){let i=await t.task.import[`:projectId`].$post({param:{projectId:n},json:{tasks:r}});if(!i.ok)throw await e.fromResponse(i);return await i.json()}export{n as t};

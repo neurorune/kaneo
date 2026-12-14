@@ -1,0 +1,1 @@
+import{i as e,t}from"./src-CScAwNMn.js";async function n(n){let r=await t.billing[`:workspaceId`].$get({param:{workspaceId:n}});if(!r.ok)throw await e.fromResponse(r);return r.json()}export{n as t};

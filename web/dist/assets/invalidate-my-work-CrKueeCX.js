@@ -1,0 +1,1 @@
+function e(e){e.invalidateQueries({queryKey:[`assigned-tasks`]}),e.invalidateQueries({queryKey:[`workspace-activity`]})}export{e as t};

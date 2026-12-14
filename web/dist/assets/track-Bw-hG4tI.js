@@ -1,0 +1,1 @@
+function e(){return typeof window<`u`&&typeof window.plausible==`function`}function t(t,n){if(e())try{window.plausible?.(t,n)}catch{}}export{t as n,e as t};

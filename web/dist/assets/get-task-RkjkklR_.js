@@ -1,0 +1,1 @@
+import{i as e,t}from"./src-CScAwNMn.js";async function n(n,r=`detail`){let i=await t.task[`:id`].$get({param:{id:n},query:{view:r}});if(!i.ok)throw await e.fromResponse(i);return await i.json()}export{n as t};

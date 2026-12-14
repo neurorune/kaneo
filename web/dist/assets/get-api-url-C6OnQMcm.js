@@ -1,0 +1,1 @@
+function e(e){let t=`KANEO_API_URL`.replace(/\/+$/,``);return`${t.endsWith(`/api`)?t:`${t}/api`}${`/${e.replace(/^\/+/,``)}`}`}export{e as t};

@@ -1,0 +1,1 @@
+function e(e){return e?.trim().replace(/[\s-]/g,``).toUpperCase()??``}function t(e){if(e.length<6||e.length%2!=0)return e;let t=e.length/2;return`${e.slice(0,t)}-${e.slice(t)}`}export{e as n,t};

@@ -1,0 +1,1 @@
+function e(e){return typeof e==`string`&&e.split(`,`).includes(`admin`)}export{e as t};

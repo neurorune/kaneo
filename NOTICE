@@ -1,0 +1,21 @@
+Kaneo Go
+========
+
+This repository is a Go reimplementation of the Kaneo API.
+
+Upstream project: https://github.com/usekaneo/kaneo
+Upstream web bundle and database migrations: Kaneo v2.53.0
+Upstream revision baked into the bundle: eefc0f2cf17d09c5bb6e9edd743ffdae6cf59c73
+
+Kaneo is Copyright (c) 2024 Andrej Acevski and the Kaneo contributors,
+licensed under the MIT License. The original LICENSE file is included in
+this repository.
+
+The embedded files under web/dist are the unmodified upstream web build,
+apart from runtime placeholder substitution performed when the binary serves
+them. The SQL files under migrations/files are the unmodified upstream
+Drizzle migrations.
+
+The Go source code in cmd/, internal/, and migrations/embed.go, web/embed.go,
+and the container/build files are a derivative work of the Kaneo API
+contract and are distributed under the same MIT License.

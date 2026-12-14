@@ -1,0 +1,1 @@
+import{t as e}from"./react-LvJHL5DS.js";var t=e(e=>({project:void 0,setProject:t=>e(()=>({project:t}))}));export{t};

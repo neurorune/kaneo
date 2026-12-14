@@ -1,0 +1,1 @@
+import{n as e}from"./shim-q6IUR86O.js";import{t}from"./compiler-runtime-CGNLJJHN.js";import{q as n}from"./index-BAYJKqFP.js";var r=t(),i=e();function a(e){let t=(0,r.c)(2),{title:a}=e,s=n(o);if(!a)return null;let c=s===`Kaneo`?a:`${a} | ${s}`,l;return t[0]===c?l=t[1]:(l=(0,i.jsx)(`title`,{children:c}),t[0]=c,t[1]=l),l}function o(e){return e.instanceName}export{a as t};

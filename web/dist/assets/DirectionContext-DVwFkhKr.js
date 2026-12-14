@@ -1,0 +1,1 @@
+import{i as e}from"./rolldown-runtime-COiEfhsA.js";import{r as t}from"./shim-q6IUR86O.js";function n(e,t=-(2**53-1),n=2**53-1){return Math.max(t,Math.min(e,n))}var r=e(t(),1),i=r.createContext(void 0);function a(){return r.useContext(i)?.direction??`ltr`}export{n,a as t};

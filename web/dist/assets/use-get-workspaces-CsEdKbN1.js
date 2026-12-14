@@ -1,0 +1,1 @@
+import{t as e}from"./auth-client-CJ7wx6gl.js";function t(){let{data:t,error:n,isPending:r}=e.useListOrganizations();return{data:t,error:n,isLoading:r,isError:!!n}}export{t};

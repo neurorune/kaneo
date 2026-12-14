@@ -1,0 +1,1 @@
+import{t as e}from"./compiler-runtime-CGNLJJHN.js";import{t}from"./useTranslation-DG-WA55J.js";var n=e();function r(){let e=(0,n.c)(2),{t:r}=t(),i;return e[0]===r?i=e[1]:(i=e=>e===`admin`?r(`settings:adminUsers.roles.admin`):e===`user`?r(`settings:adminUsers.roles.user`):e,e[0]=r,e[1]=i),i}export{r as t};

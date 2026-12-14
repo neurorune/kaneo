@@ -1,0 +1,1 @@
+var e=new Map([[`owner`,`team:roles.owner`],[`admin`,`team:roles.admin`],[`member`,`team:roles.member`],[`viewer`,`team:roles.viewer`]]);function t(t,n){return t.split(`,`).filter(e=>e!==``).map(t=>{let r=e.get(t);return r?n(r):t}).join(`, `)}export{t};

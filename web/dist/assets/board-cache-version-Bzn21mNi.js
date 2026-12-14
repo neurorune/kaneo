@@ -1,0 +1,1 @@
+var e=new WeakMap;function t(t,n,r){let i=e.get(t)??new Map;e.set(t,i);let a=r?`${n}:${r}`:n;i.set(a,(i.get(a)??0)+1)}function n(t,n,r){let i=e.get(t);return`${i?.get(n)??0}:${i?.get(`${n}:${r}`)??0}`}export{t as n,n as t};

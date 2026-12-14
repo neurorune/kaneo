@@ -1,0 +1,1 @@
+function e(e){try{let t=new URL(e);return![`http:`,`https:`].includes(t.protocol)||t.username||t.password?null:t.href}catch{return null}}function t(t){let n=e(t);n&&window.open(n,`_blank`,`noopener,noreferrer`)}export{t as n,e as t};

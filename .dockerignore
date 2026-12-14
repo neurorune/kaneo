@@ -1,0 +1,9 @@
+.git
+.gitignore
+kaneo
+kaneo-*
+data
+*.log
+*.md
+Dockerfile
+docker-compose.yml

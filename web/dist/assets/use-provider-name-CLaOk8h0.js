@@ -1,0 +1,1 @@
+import{t as e}from"./compiler-runtime-CGNLJJHN.js";import{t}from"./useTranslation-DG-WA55J.js";var n=e();function r(e){let r=(0,n.c)(3),{t:i}=t(),a;return r[0]!==e||r[1]!==i?(a=t=>t===`google`?i(`auth:providers.google`):t===`github`?i(`auth:providers.github`):t===`discord`?i(`auth:providers.discord`):e||i(`auth:providers.sso`),r[0]=e,r[1]=i,r[2]=a):a=r[2],a}export{r as t};

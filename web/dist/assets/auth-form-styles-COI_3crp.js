@@ -1,0 +1,1 @@
+var e=`flex flex-col gap-2 space-y-0`,t=`text-foreground`,n=`font-normal text-[13px] text-destructive-foreground leading-[18px]`;export{t as n,n as r,e as t};

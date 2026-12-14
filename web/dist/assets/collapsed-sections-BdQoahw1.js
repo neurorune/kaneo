@@ -1,0 +1,1 @@
+var e=[];function t(e,t){return`kaneo:${t}-collapsed:${e}`}function n(t){return Array.isArray(t)?t.filter(e=>typeof e==`string`):e}function r(e,r){let i=t(e,`list`);try{let e=window.localStorage.getItem(i);if(e===null)return;let t=n(JSON.parse(e));if(!t.includes(r))return;window.localStorage.setItem(i,JSON.stringify(t.filter(e=>e!==r)))}catch{}}export{n as i,t as n,r,e as t};

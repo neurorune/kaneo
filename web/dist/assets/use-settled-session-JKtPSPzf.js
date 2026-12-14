@@ -1,0 +1,1 @@
+import{i as e}from"./rolldown-runtime-COiEfhsA.js";import{r as t}from"./shim-q6IUR86O.js";import{t as n}from"./auth-client-CJ7wx6gl.js";var r=e(t(),1);function i(){let{data:e,isPending:t}=n.useSession(),i=(0,r.useRef)(!1);return t||(i.current=!0),{session:e,isLoading:t&&!i.current}}export{i as t};

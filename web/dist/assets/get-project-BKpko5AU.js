@@ -1,0 +1,1 @@
+import{i as e,t}from"./src-CScAwNMn.js";async function n({id:n}){let r=await t.project[`:id`].$get({param:{id:n}});if(!r.ok)throw await e.fromResponse(r);return await r.json()}export{n as t};

@@ -1,0 +1,1 @@
+import{ft as e}from"./index-BAYJKqFP.js";var t=e;export{t as component};
