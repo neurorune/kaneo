@@ -25,10 +25,19 @@ func (s *Server) sendMail(to, subject, body string) error {
 		return fmt.Errorf("smtp sender is not configured")
 	}
 	addr := net.JoinHostPort(cfg.SMTPHost, itoa(cfg.SMTPPort))
+	domain := cfg.SMTPHost
+	if at := strings.LastIndex(from, "@"); at >= 0 && at < len(from)-1 {
+		domain = from[at+1:]
+	}
+	messageID := fmt.Sprintf("<%d.%s@%s>", time.Now().UnixNano(), newID(), domain)
+	subject = strings.NewReplacer("\r", " ", "\n", " ").Replace(subject)
+	timeout := 20 * time.Second
 	msg := strings.Join([]string{
 		"From: " + from,
 		"To: " + to,
 		"Subject: " + subject,
+		"Message-ID: " + messageID,
+		"Reply-To: " + from,
 		"MIME-Version: 1.0",
 		"Content-Type: text/plain; charset=UTF-8",
 		"Date: " + time.Now().Format(time.RFC1123Z),
@@ -42,11 +51,13 @@ func (s *Server) sendMail(to, subject, body string) error {
 	}
 
 	if cfg.SMTPTLS {
-		conn, err := tls.Dial("tcp", addr, &tls.Config{ServerName: cfg.SMTPHost})
+		dialer := &net.Dialer{Timeout: timeout}
+		conn, err := tls.DialWithDialer(dialer, "tcp", addr, &tls.Config{ServerName: cfg.SMTPHost})
 		if err != nil {
 			return err
 		}
 		defer conn.Close()
+		_ = conn.SetDeadline(time.Now().Add(2 * timeout))
 		c, err := smtp.NewClient(conn, cfg.SMTPHost)
 		if err != nil {
 			return err
@@ -76,7 +87,7 @@ func (s *Server) sendMail(to, subject, body string) error {
 		return c.Quit()
 	}
 
-	c, err := smtp.Dial(addr)
+	c, err := dialSMTP(addr, timeout)
 	if err != nil {
 		return err
 	}
@@ -108,4 +119,41 @@ func (s *Server) sendMail(to, subject, body string) error {
 		return err
 	}
 	return c.Quit()
+}
+
+// dialSMTP opens a plain SMTP connection with a bounded TCP timeout.
+func dialSMTP(addr string, timeout time.Duration) (*smtp.Client, error) {
+	conn, err := net.DialTimeout("tcp", addr, timeout)
+	if err != nil {
+		return nil, err
+	}
+	_ = conn.SetDeadline(time.Now().Add(2 * timeout))
+	c, err := smtp.NewClient(conn, addrHost(addr))
+	if err != nil {
+		_ = conn.Close()
+		return nil, err
+	}
+	return c, nil
+}
+
+func addrHost(addr string) string {
+	host, _, err := net.SplitHostPort(addr)
+	if err != nil {
+		return addr
+	}
+	return host
+}
+
+// sendInvitationEmail delivers the workspace invitation link to the invitee.
+func (s *Server) sendInvitationEmail(to, invitationID, workspaceName, inviterName string) error {
+	if workspaceName == "" {
+		workspaceName = "a workspace"
+	}
+	if inviterName == "" {
+		inviterName = "A teammate"
+	}
+	link := s.Cfg.ClientURL + "/invitation/accept/" + invitationID
+	subject := fmt.Sprintf("%s invited you to join %s on Kaneo", inviterName, workspaceName)
+	body := fmt.Sprintf("%s invited you to join %s on Kaneo.\n\nAccept the invitation:\n%s\n\nThis invitation expires in 7 days.", inviterName, workspaceName, link)
+	return s.sendMail(to, subject, body)
 }

@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log"
 	"net/http"
 	"strings"
 	"time"
@@ -1022,7 +1023,7 @@ func (s *Server) handleInviteMember(w http.ResponseWriter, r *http.Request) {
 	}
 	_, u := s.currentSession(r)
 	ctx := r.Context()
-	role, _, err := s.requireWorkspaceMembership(ctx, body.OrganizationID, u.ID)
+	role, ws, err := s.requireWorkspaceMembership(ctx, body.OrganizationID, u.ID)
 	if err != nil {
 		httpx.WriteError(w, err)
 		return
@@ -1058,6 +1059,11 @@ func (s *Server) handleInviteMember(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	invite, _ := s.queryOne(ctx, `select id, workspace_id as organization_id, email, role, status, expires_at, inviter_id, created_at, project_access, project_ids from invitation where id=$1`, id)
+	if err := s.sendInvitationEmail(email, id, str(ws, "name"), u.Name); err != nil {
+		logErr("invitation email", err)
+	} else {
+		log.Printf("invitation email sent for %s", id)
+	}
 	httpx.WriteJSON(w, 200, shapeInvitations([]map[string]any{invite})[0])
 }
 
