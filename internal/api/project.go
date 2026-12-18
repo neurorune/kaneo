@@ -389,6 +389,17 @@ func (s *Server) handleReorderProjects(w http.ResponseWriter, r *http.Request) {
 		httpx.WriteError(w, err)
 		return
 	}
+	// The web client sends workspaceId as a query parameter and { projects } as
+	// the JSON body; older clients included it in the body. Accept both.
+	workspaceID := strings.TrimSpace(r.URL.Query().Get("workspaceId"))
+	if workspaceID == "" {
+		workspaceID = strings.TrimSpace(body.WorkspaceID)
+	}
+	if workspaceID == "" {
+		httpx.WriteError(w, httpx.BadRequest("Workspace ID is required"))
+		return
+	}
+	body.WorkspaceID = workspaceID
 	if err := s.requireWorkspacePerm(r.Context(), body.WorkspaceID, u.ID, "project", "update"); err != nil {
 		httpx.WriteError(w, err)
 		return
