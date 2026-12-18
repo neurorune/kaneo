@@ -81,19 +81,23 @@ database or object store is required.
   optional SMTP passthrough, no PostgreSQL service.
 - `Makefile` targets: `build`, `test`, `vet`, `run`, `docker`, `push`, `clean`.
 
-## Deployment target (planned)
+## Deployment (live)
 
-- Domain `kaneo.mirainikki.xyz` → `104.204.68.190` (synteq), loopback port
-  `8004` → container `1337`.
-- App directory `/home/star/kaneo`, Caddy site
-  `/etc/caddy/conf.d/kaneo.caddy`, access log
-  `/var/log/caddy/kaneo-access.log`, bind mount `./data:/data` owned
-  `10001:10001`.
-- SMTP via `smtp.purelymail.com:587` (STARTTLS) with `hello@mirainikki.xyz`;
-  credentials are supplied privately at deployment time and never stored in the
-  repository.
-- Draft compose/Caddy/env/runbook files live in `/tmp/opencode/kaneo-deploy/`.
-  Nothing has been deployed to synteq.
+- Domain `https://kaneo.mirainikki.xyz` → `104.204.68.190` (synteq), loopback
+  port `8004` → container `1337`.
+- Running container `kaneo-app-1` from Docker Hub image
+  `neurorune/kaneo:latest` (also tagged `2.53.0`), healthy.
+- App directory `/home/star/kaneo` with bind mount `./data:/data` owned
+  `10001:10001`; SQLite database `/data/kaneo.db` applied `0000_init` once on
+  first start. Instance deployed fresh (`hasUsers: false`).
+- Caddy site `/etc/caddy/conf.d/kaneo.caddy`, access log
+  `/var/log/caddy/kaneo-access.log`; HTTPS verified for `/api/health`,
+  `/api/config`, `/api/instance/status`, SPA root and JS assets.
+- SMTP configured via `smtp.purelymail.com:587` (STARTTLS) with
+  `hello@mirainikki.xyz`; credentials are stored only in the mode-600 `.env`
+  on synteq and never in the repository. SMTP authentication was verified from
+  synteq.
+- Source repository: private `https://github.com/neurorune/kaneo`.
 
 ## Checks
 
