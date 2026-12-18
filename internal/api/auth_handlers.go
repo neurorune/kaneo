@@ -1049,14 +1049,41 @@ func (s *Server) handleInviteMember(w http.ResponseWriter, r *http.Request) {
 	if projectIDs == nil {
 		projectIDs = []string{}
 	}
-	id := newID()
-	_, err = s.Pool.Exec(ctx, `insert into invitation (id, workspace_id, email, role, status, expires_at, inviter_id, created_at, project_access, project_ids)
-		values($1,$2,$3,$4,'pending',$5,$6,now(),$7,$8)`,
-		id, body.OrganizationID, email, strings.Join(roles, ","), time.Now().Add(7*24*time.Hour), u.ID, projectAccess, projectIDs)
+	expiresAt := time.Now().Add(7 * 24 * time.Hour)
+	roleList := strings.Join(roles, ",")
+
+	// Re-inviting the same email to the same workspace must not pile up
+	// duplicate pending rows: reuse the newest pending invitation instead
+	// (extending its expiry even if it had already expired).
+	var id string
+	err = s.Pool.QueryRow(ctx, `select id from invitation
+		where workspace_id=$1 and lower(email)=lower($2) and status='pending'
+		order by created_at desc, id desc limit 1`, body.OrganizationID, email).Scan(&id)
+	if err != nil && !errors.Is(err, dbx.ErrNoRows) {
+		logErr("invite", err)
+		httpx.WriteError(w, httpx.Internal("Could not create invitation"))
+		return
+	}
+	if id != "" {
+		_, err = s.Pool.Exec(ctx, `update invitation set role=$2, project_access=$3, project_ids=$4, inviter_id=$5, expires_at=$6, created_at=now() where id=$1`,
+			id, roleList, projectAccess, projectIDs, u.ID, expiresAt)
+	} else {
+		id = newID()
+		_, err = s.Pool.Exec(ctx, `insert into invitation (id, workspace_id, email, role, status, expires_at, inviter_id, created_at, project_access, project_ids)
+			values($1,$2,$3,$4,'pending',$5,$6,now(),$7,$8)`,
+			id, body.OrganizationID, email, roleList, expiresAt, u.ID, projectAccess, projectIDs)
+	}
 	if err != nil {
 		logErr("invite", err)
 		httpx.WriteError(w, httpx.Internal("Could not create invitation"))
 		return
+	}
+	// Keep at most one pending invitation per workspace+email. Older
+	// duplicates are deleted; accepted/canceled/rejected history is untouched.
+	if _, err := s.Pool.Exec(ctx, `delete from invitation
+		where workspace_id=$1 and lower(email)=lower($2) and status='pending' and id<>$3`,
+		body.OrganizationID, email, id); err != nil {
+		logErr("invite dedupe", err)
 	}
 	invite, _ := s.queryOne(ctx, `select id, workspace_id as organization_id, email, role, status, expires_at, inviter_id, created_at, project_access, project_ids from invitation where id=$1`, id)
 	if err := s.sendInvitationEmail(email, id, str(ws, "name"), u.Name); err != nil {
@@ -1149,6 +1176,9 @@ func (s *Server) handleAcceptInvitation(w http.ResponseWriter, r *http.Request) 
 		_, _ = s.Pool.Exec(ctx, `insert into workspace_member (id, workspace_id, role, joined_at, user_id) values($1,$2,$3,now(),$4)`, newID(), wsID, str(row, "role"), u.ID)
 	}
 	_, _ = s.Pool.Exec(ctx, `update invitation set status='accepted' where id=$1`, body.InvitationID)
+	// Cancel leftover duplicate pending invitations for the same workspace+email
+	// so an accepted user does not keep stale invites.
+	_, _ = s.Pool.Exec(ctx, `update invitation set status='canceled' where workspace_id=$1 and lower(email)=lower($2) and status='pending' and id<>$3`, wsID, u.Email, body.InvitationID)
 	if pa := str(row, "projectAccess"); pa == "selected" {
 		ids := stringSlice(row, "projectIds")
 		_, _ = s.Pool.Exec(ctx, `insert into workspace_member_access (id, workspace_id, user_id, project_access, created_at, updated_at) values($1,$2,$3,'selected',now(),now()) on conflict do nothing`, newID(), wsID, u.ID)
