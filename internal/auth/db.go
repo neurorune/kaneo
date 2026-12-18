@@ -5,27 +5,27 @@ import (
 	"errors"
 	"time"
 
-	"github.com/jackc/pgx/v5"
-	"github.com/jackc/pgx/v5/pgxpool"
-
+	"github.com/neurorune/kaneo/internal/dbx"
 	"github.com/neurorune/kaneo/internal/httpx"
 )
 
 type Store struct {
-	Pool *pgxpool.Pool
+	Pool *dbx.Pool
 }
 
-func NewStore(pool *pgxpool.Pool) *Store { return &Store{Pool: pool} }
+func NewStore(pool *dbx.Pool) *Store { return &Store{Pool: pool} }
 
 func NewID() string { return httpx.NewID() }
 
 const userCols = `id, name, email, email_verified, image, created_at, updated_at, is_anonymous, locale, role, banned, ban_reason, ban_expires`
 
-func scanUser(row pgx.Row) (*User, error) {
+type rowScanner interface{ Scan(dest ...any) error }
+
+func scanUser(row rowScanner) (*User, error) {
 	var u User
 	err := row.Scan(&u.ID, &u.Name, &u.Email, &u.EmailVerified, &u.Image, &u.CreatedAt,
 		&u.UpdatedAt, &u.IsAnonymous, &u.Locale, &u.Role, &u.Banned, &u.BanReason, &u.BanExpires)
-	if errors.Is(err, pgx.ErrNoRows) {
+	if errors.Is(err, dbx.ErrNoRows) {
 		return nil, ErrNotFound
 	}
 	if err != nil {
@@ -100,11 +100,11 @@ func (s *Store) CreateSession(ctx context.Context, sess *Session, ip, ua string)
 
 const sessionCols = `id, user_id, expires_at, token, created_at, updated_at, ip_address, user_agent, active_organization_id, active_team_id, impersonated_by`
 
-func scanSession(row pgx.Row) (*Session, error) {
+func scanSession(row rowScanner) (*Session, error) {
 	var s Session
 	err := row.Scan(&s.ID, &s.UserID, &s.ExpiresAt, &s.Token, &s.CreatedAt, &s.UpdatedAt,
 		&s.IPAddress, &s.UserAgent, &s.ActiveOrganizationID, &s.ActiveTeamID, &s.ImpersonatedBy)
-	if errors.Is(err, pgx.ErrNoRows) {
+	if errors.Is(err, dbx.ErrNoRows) {
 		return nil, ErrNotFound
 	}
 	if err != nil {
@@ -181,7 +181,7 @@ func (s *Store) UpdatePassword(ctx context.Context, userID, hash string) error {
 func (s *Store) GetPasswordHash(ctx context.Context, userID string) (string, error) {
 	var hash *string
 	err := s.Pool.QueryRow(ctx, `select password from account where user_id=$1 and provider_id='credential' limit 1`, userID).Scan(&hash)
-	if errors.Is(err, pgx.ErrNoRows) || hash == nil {
+	if errors.Is(err, dbx.ErrNoRows) || hash == nil {
 		return "", ErrNotFound
 	}
 	return *hash, err

@@ -21,7 +21,7 @@ func (s *Server) handleAdminOverview(w http.ResponseWriter, r *http.Request) {
 	ctx := r.Context()
 	var users, active, deactivated, workspaces, archived int
 	_ = s.Pool.QueryRow(ctx, `select count(*) from "user"`).Scan(&users)
-	_ = s.Pool.QueryRow(ctx, `select count(distinct user_id) from session where updated_at > now() - interval '30 days'`).Scan(&active)
+	_ = s.Pool.QueryRow(ctx, `select count(distinct user_id) from session where updated_at > strftime('%Y-%m-%d %H:%M:%f','now','-30 days')`).Scan(&active)
 	_ = s.Pool.QueryRow(ctx, `select count(*) from "user" where coalesce(banned,false)=true`).Scan(&deactivated)
 	_ = s.Pool.QueryRow(ctx, `select count(*) from workspace`).Scan(&workspaces)
 	_ = s.Pool.QueryRow(ctx, `select count(*) from workspace where archived_at is not null`).Scan(&archived)
@@ -519,10 +519,13 @@ func (s *Server) handleAdminRoles(w http.ResponseWriter, r *http.Request) {
 	out := make([]map[string]any, 0, len(rows))
 	for _, row := range rows {
 		perms := []string{}
-		if p, ok := row["permissions"].([]any); ok {
-			for _, v := range p {
-				perms = append(perms, str(map[string]any{"v": v}, "v"))
-			}
+		p, _ := row["permissions"].([]any)
+		if raw, ok := row["permissions"].(json.RawMessage); ok {
+			// SQLite stores the text[] column as a JSON array.
+			_ = json.Unmarshal(raw, &p)
+		}
+		for _, v := range p {
+			perms = append(perms, str(map[string]any{"v": v}, "v"))
 		}
 		out = append(out, map[string]any{
 			"id": row["id"], "name": row["name"], "permissions": perms,

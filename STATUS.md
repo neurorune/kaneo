@@ -1,97 +1,108 @@
-# Port status
+# Kaneo SQLite (Go) status
 
-Verified on 2026-12-14 against Kaneo v2.53.0 (upstream revision `eefc0f2cf17d09c5bb6e9edd743ffdae6cf59c73`).
+Verified on 2026-12-18 against the embedded upstream web bundle Kaneo v2.53.0
+(upstream revision `eefc0f2cf17d09c5bb6e9edd743ffdae6cf59c73`).
 
 ## Summary
 
-The Go backend is complete against the upstream HTTP contract. The unmodified upstream SPA is served by the Go binary and was exercised in a real browser across authentication, onboarding, projects, tasks, settings, sharing, imports, search, notifications, and developer tooling with zero failed API requests.
+This is the SQLite edition of the Kaneo Go port. Only the database engine
+changed relative to the PostgreSQL-backed Go port: the API routes, response
+shapes, and the unmodified upstream SPA are the same. The server is a single Go
+binary using an embedded SQLite file (`modernc.org/sqlite`, no CGO); no external
+database or object store is required.
 
 | Area | Status |
 | --- | --- |
-| Documented HTTP routes | 205/205 paths (270/270 operations) present |
-| Database schema | 81/81 upstream migrations applied on a fresh database |
-| Web application | Upstream v2.53.0 bundle served same-origin, no source changes |
-| Realtime | WebSocket event hub on `/api/ws/{projectId}` and `/api/ws/user` |
-| Auth | better-auth-compatible sessions, organizations, invitations, API keys, device flow |
-| Assets | Presigned local uploads, finalize, serving, deletion |
-| Optional integrations | Configuration UI works; outbound provider calls degrade gracefully |
+| Go build / vet / test | pass |
+| SQLite schema | 54 tables, 463 columns, 110 indexes (30 unique), 71 foreign keys |
+| Migrations | one embedded `0000_init`, tracked in `kaneo_go_migrations` |
+| API smoke test | 134/134 checks pass |
+| Browser flow (Playwright) | 13/13 steps pass, zero page errors |
+| Web application | upstream v2.53.0 bundle served same-origin, no source changes |
+| Packaging | multi-stage Dockerfile, non-root UID/GID 10001:10001, volume `/data` |
 
-## Route parity
+## Schema and database layer
 
-`go test ./internal/api -run TestDumpRoutes` prints the registered chi routes. Comparing them with `apps/docs/openapi.json` by normalized path and method yields:
+- `migrations/sqlite/0000_init.sql` is generated from the upstream Drizzle
+  snapshot `0080` and embeds the full schema (tables, columns, indexes, unique
+  constraints, foreign keys).
+- The migration runner records each applied version and its content hash in
+  `kaneo_go_migrations` and skips already-applied migrations, so startup on an
+  existing database is idempotent. `KANEO_SKIP_MIGRATIONS=1` disables it.
+- Connections use `busy_timeout(10000)`, `foreign_keys(ON)` and, for file-backed
+  databases, `journal_mode(WAL)`.
+- PostgreSQL-shaped SQL from the handlers is translated at the driver boundary
+  (`$n` → `?`, `ilike` → `like`, `now()` → `strftime`, `gen_random_uuid()` →
+  `randomblob`). `jsonb`/`text[]` values are stored as JSON text, booleans as
+  `0/1`, and timestamps as fixed-width UTC text, then normalized back to Go
+  types on scan.
+- The schema was validated with Python `sqlite3` (`foreign_keys=ON`), applied
+  twice without error.
 
-- Missing: `DELETE /api/workflow-rule/{id}` (only from chi's `Walk` output; the route is registered and returns `404 {"message":"Workflow rule not found"}` for an unknown id at runtime).
-- Extra routes are compatibility aliases for better-auth and older clients.
+## Verified checks
 
-## Database
+- `go build ./cmd/kaneo`, `go vet ./...`, `go test ./...` pass; `internal/dbx`
+  unit tests pass.
+- API smoke test (`/tmp/opencode/kaneo-sqlite-tests/api-smoke.py`): 134/134
+  checks against a local server backed by SQLite.
+- Playwright UI flow (`/tmp/opencode/kaneo-sqlite-tests/ui-flow.mjs`): 13/13
+  steps covering signup, onboarding, project/task UI, task edit
+  (title/status/priority), label + comment, custom field, visibility/public
+  page, calendar feed, API key, and search. Zero page errors.
+- Restart persistence: starting the binary twice against the same database file
+  applied `0000_init` once (second start applied no migrations), kept 54 app
+  tables plus `kaneo_go_migrations`, and left `journal_mode=wal`.
+- The smoke and UI scripts above are test artefacts, not part of the repository.
 
-- Fresh database `kaneo_fresh` migrated from scratch: 81 migrations recorded in `kaneo_go_migrations`, 55 tables.
-- Repeated start is idempotent; migrations are embedded in the binary.
-- JSON, `text[]`, timestamps, and nullable columns are handled natively through `pgx`.
+## Known notes
 
-## Verified browser flows
+- One benign console/API 400: `GET /api/auth/organization/get-full-organization`
+  from the web app on `/dashboard/workspace/create` before an active
+  organization exists. This is pre-existing PostgreSQL-edition behaviour and
+  does not fail any UI step.
+- SQLite `LIKE` is case-insensitive for ASCII only, so search differs from
+  PostgreSQL `ILIKE` for non-ASCII text. Default text ordering is binary;
+  timestamps sort chronologically because they are fixed-width UTC text.
+- A single host/container should own the database file (WAL). Back up with the
+  app stopped, or copy the database plus `-wal`/`-shm` consistently.
+- Optional integration providers do not perform outbound API calls; their local
+  configuration is stored and sync/import actions return "not configured".
+  Billing reports `billingEnabled: false` with full entitlement. Email is sent
+  only when SMTP is configured.
 
-All of the following were driven through the real UI with Playwright, recording console errors and non-2xx `/api` responses. Unless noted, results were zero errors and zero failed requests.
+## Packaging
 
-### Authentication and onboarding
+- `Dockerfile`: multi-stage `golang:1.27-alpine` build, `alpine:3.22` runtime,
+  non-root `10001:10001`, workdir `/data`, `DATABASE_PATH=/data/kaneo.db`,
+  `UPLOAD_DIR=/data/uploads`, `VOLUME /data`, healthcheck
+  `wget /api/health`.
+- `docker-compose.yml`: single `kaneo` service from
+  `neurorune/kaneo:latest`, named volume `kaneo-data:/data`,
+  optional SMTP passthrough, no PostgreSQL service.
+- `Makefile` targets: `build`, `test`, `vet`, `run`, `docker`, `push`, `clean`.
 
-- Sign-up, sign-in, sign-out, guest sign-in, session persistence.
-- First-run onboarding: workspace creation, team-size choice, starter project and tasks.
-- Invitations: send, pending list, accept as a second user, invalid-invitation page.
-- Workspace switching and active organization gating.
+## Deployment target (planned)
 
-### Projects and board
-
-- Workspace dashboard and project list.
-- Project creation, rename, settings autosave, archive/unarchive, move, delete.
-- Board loading (paginated), task creation, drag-and-drop between columns (`POST /api/task/reorder`).
-- Column creation, update, reorder, deletion.
-- Board views: board, list, calendar, Gantt (with due dates), display options and filters.
-- Public project page and visibility toggle; anonymous access to public project data and assets.
-
-### Tasks
-
-- Task detail modal, title/status/priority/assignee/dates/estimate updates.
-- Rich description save and description image upload.
-- Labels: create, attach, detach.
-- Subtasks and task relations (related, blocks, blocked by).
-- Resources/attachments: presign, upload, finalize, list, download.
-- Comments create and list.
-- Time tracking start/stop.
-- Custom fields: create definitions, set per-task values, filter values.
-- Search by title and by ticket id (`PROJECT-123`).
-- Duplicate/ID/title/Markdown clipboard actions.
-
-### Settings
-
-- Account profile, preferences, notifications, security.
-- API keys: create (with expiry), list, reveal, authenticate with `x-api-key` and `Authorization: Bearer`.
-- Workspace general, roles, labels, import.
-- Project general, workflow, custom fields, visibility, integrations, calendar feeds.
-- Calendar feeds: create, copy URL, list, revoke; ICS feed serves scheduled tasks.
-- Notification preferences: workspace rules, channels, masked secrets.
-- Admin workspace member and role management endpoints.
-
-### Imports and integrations
-
-- Import page renders source cards and run history (`runs: []`).
-- Trello authorize URL, GitHub repositories page, and all project integration pages render and load empty state without errors.
-- Billing endpoint reports a disabled configuration with full entitlement.
-
-## Known non-goals / limitations
-
-- Optional integration providers do not perform real outbound API calls. Configuration is stored locally; sync/import actions return a clear "not configured" response.
-- Billing checkout/portal return "Billing is not configured on this instance"; the UI hides those actions because `billingEnabled` is false.
-- Email is only sent when SMTP is configured. Invitation links are always shown in the UI so they can be shared manually.
-- Admin instance pages are available to instance-admin users at the API level; the upstream SPA only exposes them when the instance reports admin access.
-- Playwright test scripts used for verification are not part of the repository.
+- Domain `kaneo.mirainikki.xyz` → `104.204.68.190` (synteq), loopback port
+  `8004` → container `1337`.
+- App directory `/home/star/kaneo`, Caddy site
+  `/etc/caddy/conf.d/kaneo.caddy`, access log
+  `/var/log/caddy/kaneo-access.log`, bind mount `./data:/data` owned
+  `10001:10001`.
+- SMTP via `smtp.purelymail.com:587` (STARTTLS) with `hello@mirainikki.xyz`;
+  credentials are supplied privately at deployment time and never stored in the
+  repository.
+- Draft compose/Caddy/env/runbook files live in `/tmp/opencode/kaneo-deploy/`.
+  Nothing has been deployed to synteq.
 
 ## Checks
 
 ```text
+go build ./cmd/kaneo                          pass
 go vet ./...                                  clean
 go test ./...                                 pass
-go build ./cmd/kaneo                          pass
-Fresh-database migration + /api/health        pass
-Route parity vs upstream OpenAPI              205/205 paths
+SQLite schema apply (twice, foreign_keys=ON)   pass
+API smoke test                                134/134
+Playwright UI flow                            13/13
+Restart on existing database                  no-op migrations, WAL kept
 ```

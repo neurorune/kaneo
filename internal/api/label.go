@@ -5,8 +5,7 @@ import (
 	"net/http"
 	"strings"
 
-	"github.com/jackc/pgx/v5"
-
+	"github.com/neurorune/kaneo/internal/dbx"
 	"github.com/neurorune/kaneo/internal/httpx"
 )
 
@@ -240,4 +239,4 @@ func (s *Server) handleConfirmLabel(w http.ResponseWriter, r *http.Request) {
 }
 
 var _ = errors.Is
-var _ = pgx.ErrNoRows
+var _ = dbx.ErrNoRows

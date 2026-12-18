@@ -1,9 +1,15 @@
 .git
 .gitignore
+.env
+.env.*
 kaneo
 kaneo-*
 data
+*.db
+*.db-shm
+*.db-wal
 *.log
 *.md
 Dockerfile
 docker-compose.yml
+tools

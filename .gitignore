@@ -1,6 +1,9 @@
 /kaneo
 /kaneo-*
 /data/
+*.db
+*.db-shm
+*.db-wal
 *.log
 *.tmp
 .env

@@ -9,8 +9,7 @@ import (
 	"strings"
 	"time"
 
-	"github.com/jackc/pgx/v5"
-
+	"github.com/neurorune/kaneo/internal/dbx"
 	"github.com/neurorune/kaneo/internal/httpx"
 )
 
@@ -868,7 +867,7 @@ func (s *Server) handleDescriptionPages(w http.ResponseWriter, r *http.Request) 
 }
 
 var _ = errors.Is
-var _ = pgx.ErrNoRows
+var _ = dbx.ErrNoRows
 
 // handleImportTasks ports the bulk import endpoint. Each task is reported
 // individually so a partial import still returns HTTP 200.

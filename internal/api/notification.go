@@ -40,7 +40,7 @@ func (s *Server) handleListNotifications(w http.ResponseWriter, r *http.Request)
 	query := `select ` + notificationCols + ` from notification where user_id=$1`
 	args := []any{u.ID}
 	if ws := r.URL.Query().Get("workspaceId"); ws != "" {
-		query += ` and (event_data->>'workspaceId' = $2 or resource_id in (select id from workspace where id=$2))`
+		query += ` and (json_extract(event_data, '$.workspaceId') = $2 or resource_id in (select id from workspace where id=$2))`
 		args = append(args, ws)
 	}
 	query += ` order by created_at desc limit 200`

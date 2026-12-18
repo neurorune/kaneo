@@ -1,4 +1,4 @@
-// Package store owns the PostgreSQL connection pool and schema migrations.
+// Package store owns the SQLite connection pool and schema migrations.
 package store
 
 import (
@@ -7,43 +7,51 @@ import (
 	"encoding/hex"
 	"fmt"
 	"log"
+	"os"
+	"path/filepath"
 	"sort"
 	"strings"
 	"time"
 
-	"github.com/jackc/pgx/v5"
-	"github.com/jackc/pgx/v5/pgxpool"
-
+	"github.com/neurorune/kaneo/internal/dbx"
 	"github.com/neurorune/kaneo/migrations"
 )
 
 type DB struct {
-	Pool *pgxpool.Pool
+	Pool *dbx.Pool
 }
 
-func Open(ctx context.Context, url string, maxConns int) (*DB, error) {
-	cfg, err := pgxpool.ParseConfig(url)
-	if err != nil {
-		return nil, fmt.Errorf("parse database url: %w", err)
+// Open connects to the SQLite database at path. Parent directories for a plain
+// file path are created so the default ./data/kaneo.db works from a fresh
+// checkout. :memory: and file: DSNs are passed through untouched.
+func Open(ctx context.Context, path string, maxConns int) (*DB, error) {
+	if path == "" {
+		path = "./data/kaneo.db"
 	}
-	if maxConns > 0 {
-		cfg.MaxConns = int32(maxConns)
-	} else {
-		cfg.MaxConns = 10
+	if path != ":memory:" && !strings.HasPrefix(path, "file:") {
+		if dir := filepath.Dir(path); dir != "" && dir != "." {
+			if err := os.MkdirAll(dir, 0o755); err != nil {
+				return nil, fmt.Errorf("create database directory %s: %w", dir, err)
+			}
+		}
 	}
-	cfg.ConnConfig.RuntimeParams["application_name"] = "kaneo-go"
-	pool, err := pgxpool.NewWithConfig(ctx, cfg)
+	pool, err := dbx.Open(ctx, path, maxConns)
 	if err != nil {
-		return nil, err
+		return nil, fmt.Errorf("open database: %w", err)
 	}
 	if err := pool.Ping(ctx); err != nil {
-		pool.Close()
+		_ = pool.Close()
 		return nil, fmt.Errorf("connect database: %w", err)
 	}
 	return &DB{Pool: pool}, nil
 }
 
-func (d *DB) Close() { d.Pool.Close() }
+func (d *DB) Close() {
+	if d == nil || d.Pool == nil {
+		return
+	}
+	_ = d.Pool.Close()
+}
 
 type migrationFile struct {
 	name string
@@ -52,7 +60,7 @@ type migrationFile struct {
 }
 
 func loadFiles() ([]migrationFile, error) {
-	entries, err := migrations.FS.ReadDir("files")
+	entries, err := migrations.SQLiteFS.ReadDir("sqlite")
 	if err != nil {
 		return nil, err
 	}
@@ -61,7 +69,7 @@ func loadFiles() ([]migrationFile, error) {
 		if e.IsDir() || !strings.HasSuffix(e.Name(), ".sql") {
 			continue
 		}
-		raw, err := migrations.FS.ReadFile("files/" + e.Name())
+		raw, err := migrations.SQLiteFS.ReadFile("sqlite/" + e.Name())
 		if err != nil {
 			return nil, err
 		}
@@ -76,28 +84,23 @@ func loadFiles() ([]migrationFile, error) {
 	return files, nil
 }
 
-// Migrate applies any pending upstream migrations. It is safe to run against a
-// database previously managed by Drizzle: hashes already recorded there are
-// treated as applied.
+// Migrate applies any pending SQLite schema migrations and records them in
+// kaneo_go_migrations. It is idempotent: already applied versions (or matching
+// content hashes) are skipped on restart.
 func (d *DB) Migrate(ctx context.Context) error {
-	conn, err := d.Pool.Acquire(ctx)
-	if err != nil {
-		return err
-	}
-	defer conn.Release()
-
-	if _, err := conn.Exec(ctx, `create table if not exists kaneo_go_migrations (
+	db := d.Pool.SQL()
+	if _, err := db.ExecContext(ctx, `create table if not exists kaneo_go_migrations (
 		version text primary key,
 		hash text not null,
-		applied_at timestamptz not null default now()
+		applied_at text not null default (strftime('%Y-%m-%d %H:%M:%f','now'))
 	)`); err != nil {
-		return err
+		return fmt.Errorf("create migrations table: %w", err)
 	}
 
 	applied := map[string]bool{}
-	rows, err := conn.Query(ctx, `select version, hash from kaneo_go_migrations`)
+	rows, err := db.QueryContext(ctx, `select version, hash from kaneo_go_migrations`)
 	if err != nil {
-		return err
+		return fmt.Errorf("read migrations: %w", err)
 	}
 	for rows.Next() {
 		var v, h string
@@ -108,21 +111,11 @@ func (d *DB) Migrate(ctx context.Context) error {
 		applied[v] = true
 		applied["h:"+h] = true
 	}
-	rows.Close()
-
-	var drizzleExist bool
-	if err := conn.QueryRow(ctx, `select exists(select 1 from information_schema.schemata where schema_name='drizzle')`).Scan(&drizzleExist); err == nil && drizzleExist {
-		rows, err := conn.Query(ctx, `select hash from drizzle.__drizzle_migrations`)
-		if err == nil {
-			for rows.Next() {
-				var h string
-				if err := rows.Scan(&h); err == nil {
-					applied["h:"+h] = true
-				}
-			}
-			rows.Close()
-		}
+	if err := rows.Err(); err != nil {
+		rows.Close()
+		return err
 	}
+	rows.Close()
 
 	files, err := loadFiles()
 	if err != nil {
@@ -133,26 +126,28 @@ func (d *DB) Migrate(ctx context.Context) error {
 		if applied[f.name] || applied["h:"+f.hash] {
 			continue
 		}
-		statements := splitStatements(f.sql)
-		tx, err := conn.Begin(ctx)
+		tx, err := db.BeginTx(ctx, nil)
 		if err != nil {
 			return err
 		}
-		for _, stmt := range statements {
-			if strings.TrimSpace(stmt) == "" {
+		for _, stmt := range splitStatements(f.sql) {
+			stmt = strings.TrimSpace(stmt)
+			if stmt == "" || isCommentOnly(stmt) {
 				continue
 			}
-			if _, err := tx.Exec(ctx, stmt); err != nil {
-				_ = tx.Rollback(ctx)
+			if _, err := tx.ExecContext(ctx, stmt); err != nil {
+				_ = tx.Rollback()
 				return fmt.Errorf("migration %s: %w", f.name, err)
 			}
 		}
-		if _, err := tx.Exec(ctx, `insert into kaneo_go_migrations(version, hash) values($1,$2) on conflict (version) do nothing`, f.name, f.hash); err != nil {
-			_ = tx.Rollback(ctx)
-			return err
+		if _, err := tx.ExecContext(ctx,
+			`insert into kaneo_go_migrations(version, hash) values(?, ?) on conflict (version) do nothing`,
+			f.name, f.hash); err != nil {
+			_ = tx.Rollback()
+			return fmt.Errorf("migration %s: record: %w", f.name, err)
 		}
-		if err := tx.Commit(ctx); err != nil {
-			return err
+		if err := tx.Commit(); err != nil {
+			return fmt.Errorf("migration %s: commit: %w", f.name, err)
 		}
 		pending++
 	}
@@ -163,8 +158,22 @@ func (d *DB) Migrate(ctx context.Context) error {
 }
 
 func splitStatements(sql string) []string {
-	parts := strings.Split(sql, "--> statement-breakpoint")
-	return parts
+	return strings.Split(sql, "--> statement-breakpoint")
+}
+
+// isCommentOnly reports whether a statement fragment has no executable SQL,
+// only blank lines and -- comments.
+func isCommentOnly(stmt string) bool {
+	for _, line := range strings.Split(stmt, "\n") {
+		line = strings.TrimSpace(line)
+		if line == "" {
+			continue
+		}
+		if !strings.HasPrefix(line, "--") {
+			return false
+		}
+	}
+	return true
 }
 
 // AppliedMigrations reports how many tracked migrations exist (admin status).
@@ -172,19 +181,6 @@ func (d *DB) AppliedMigrations(ctx context.Context) (int, error) {
 	var n int
 	err := d.Pool.QueryRow(ctx, `select count(*) from kaneo_go_migrations`).Scan(&n)
 	return n, err
-}
-
-// WithTx runs fn inside a transaction.
-func (d *DB) WithTx(ctx context.Context, fn func(tx pgx.Tx) error) error {
-	tx, err := d.Pool.Begin(ctx)
-	if err != nil {
-		return err
-	}
-	if err := fn(tx); err != nil {
-		_ = tx.Rollback(ctx)
-		return err
-	}
-	return tx.Commit(ctx)
 }
 
 // Health pings the database for the admin/system status endpoint.

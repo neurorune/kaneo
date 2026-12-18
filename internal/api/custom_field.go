@@ -97,7 +97,7 @@ func (s *Server) handleCreateCustomField(w http.ResponseWriter, r *http.Request)
 		options = string(body.Options)
 	}
 	_, err := s.Pool.Exec(r.Context(), `insert into custom_field_definition (id, project_id, name, type, required, default_value, options, position, hidden_options, created_at, updated_at)
-		values($1,$2,$3,$4,$5,$6,$7,$8,'[]'::jsonb,now(),now())`,
+		values($1,$2,$3,$4,$5,$6,$7,$8,'[]',now(),now())`,
 		id, body.ProjectID, name, typ, body.Required, body.DefaultValue, options, pos)
 	if err != nil {
 		httpx.WriteError(w, httpx.Internal("Could not create custom field"))
@@ -299,8 +299,8 @@ func (s *Server) handleCustomFieldFilterValues(w http.ResponseWriter, r *http.Re
 		return
 	}
 	rows, err := s.query(r.Context(), `select d.id as field_id, d.name as field_name, d.type as field_type,
-		coalesce((select json_agg(distinct v.value) from custom_field_value v join task t on t.id=v.task_id
-			where v.field_id=d.id and t.project_id=$1 and v.value is not null), '[]'::json) as values
+		coalesce((select json_group_array(distinct v.value order by v.value) from custom_field_value v join task t on t.id=v.task_id
+			where v.field_id=d.id and t.project_id=$1 and v.value is not null), '[]') as "values"
 		from custom_field_definition d where d.project_id=$1 order by d.position`, projectID)
 	if err != nil {
 		httpx.WriteError(w, err)

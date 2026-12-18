@@ -12,9 +12,8 @@ import (
 	"unicode"
 
 	"github.com/go-chi/chi/v5"
-	"github.com/jackc/pgx/v5"
-	"github.com/jackc/pgx/v5/pgconn"
 
+	"github.com/neurorune/kaneo/internal/dbx"
 	"github.com/neurorune/kaneo/internal/httpx"
 )
 
@@ -35,12 +34,12 @@ func (s *Server) queryOne(ctx context.Context, sql string, args ...any) (map[str
 		return nil, err
 	}
 	if len(rows) == 0 {
-		return nil, pgx.ErrNoRows
+		return nil, dbx.ErrNoRows
 	}
 	return rows[0], nil
 }
 
-func rowsToMaps(rows pgx.Rows) ([]map[string]any, error) {
+func rowsToMaps(rows *dbx.Rows) ([]map[string]any, error) {
 	fields := rows.FieldDescriptions()
 	out := []map[string]any{}
 	for rows.Next() {
@@ -119,6 +118,10 @@ func str(m map[string]any, key string) string {
 		switch x := v.(type) {
 		case string:
 			return x
+		case json.RawMessage:
+			// JSON columns come back from dbx as RawMessage; callers using
+			// str() expect the JSON text (e.g. to re-parse or write it back).
+			return string(x)
 		default:
 			return fmt.Sprint(x)
 		}
@@ -179,10 +182,9 @@ func strPtr(m map[string]any, key string) *string {
 
 func now() time.Time { return time.Now().UTC().Truncate(time.Millisecond) }
 
-// isUniqueViolation reports whether err is a PostgreSQL unique constraint error.
+// isUniqueViolation reports whether err is a SQLite unique constraint error.
 func isUniqueViolation(err error) bool {
-	var pgErr *pgconn.PgError
-	return errors.As(err, &pgErr) && pgErr.Code == "23505"
+	return dbx.IsUniqueViolation(err)
 }
 
 func notFound(msg string) error { return httpx.NotFound(msg) }
@@ -199,14 +201,14 @@ func (s *Server) requireWorkspaceMembership(ctx context.Context, workspaceID str
 		return "", nil, httpx.BadRequest("Workspace ID is required")
 	}
 	ws, err := s.queryOne(ctx, `select * from workspace where id=$1`, workspaceID)
-	if errors.Is(err, pgx.ErrNoRows) {
+	if errors.Is(err, dbx.ErrNoRows) {
 		return "", nil, httpx.NotFound("Workspace not found")
 	}
 	if err != nil {
 		return "", nil, err
 	}
 	row, err := s.queryOne(ctx, `select role from workspace_member where workspace_id=$1 and user_id=$2 limit 1`, workspaceID, userID)
-	if errors.Is(err, pgx.ErrNoRows) {
+	if errors.Is(err, dbx.ErrNoRows) {
 		var admin bool
 		_ = s.Pool.QueryRow(ctx, `select coalesce(role,'') like '%admin%' from "user" where id=$1`, userID).Scan(&admin)
 		if admin {
@@ -248,7 +250,7 @@ func (s *Server) projectAccessAllowed(ctx context.Context, projectID, userID str
 func (s *Server) workspaceOfProject(ctx context.Context, projectID string) (string, error) {
 	var ws string
 	err := s.Pool.QueryRow(ctx, `select workspace_id from project where id=$1`, projectID).Scan(&ws)
-	if errors.Is(err, pgx.ErrNoRows) {
+	if errors.Is(err, dbx.ErrNoRows) {
 		return "", httpx.NotFound("Project not found")
 	}
 	return ws, err
@@ -258,7 +260,7 @@ func (s *Server) workspaceOfProject(ctx context.Context, projectID string) (stri
 func (s *Server) workspaceOfTask(ctx context.Context, taskID string) (string, error) {
 	var ws string
 	err := s.Pool.QueryRow(ctx, `select p.workspace_id from task t join project p on p.id=t.project_id where t.id=$1`, taskID).Scan(&ws)
-	if errors.Is(err, pgx.ErrNoRows) {
+	if errors.Is(err, dbx.ErrNoRows) {
 		return "", httpx.NotFound("Task not found")
 	}
 	return ws, err
@@ -267,7 +269,7 @@ func (s *Server) workspaceOfTask(ctx context.Context, taskID string) (string, er
 func (s *Server) projectOfTask(ctx context.Context, taskID string) (string, error) {
 	var pid string
 	err := s.Pool.QueryRow(ctx, `select project_id from task where id=$1`, taskID).Scan(&pid)
-	if errors.Is(err, pgx.ErrNoRows) {
+	if errors.Is(err, dbx.ErrNoRows) {
 		return "", httpx.NotFound("Task not found")
 	}
 	return pid, err
@@ -462,8 +464,8 @@ func (s *Server) taskSubtaskMeta(ctx context.Context, taskID string) (bool, int,
 	var isSub bool
 	_ = s.Pool.QueryRow(ctx, `select exists(select 1 from task_relation where target_task_id=$1 and relation_type='subtask')`, taskID).Scan(&isSub)
 	var total, completed int
-	_ = s.Pool.QueryRow(ctx, `select count(*), count(*) filter (where exists (
-			select 1 from "column" c where c.id=tt.column_id and c.is_final)) 
+	_ = s.Pool.QueryRow(ctx, `select count(*), coalesce(sum(case when exists (
+			select 1 from "column" c where c.id=tt.column_id and c.is_final) then 1 else 0 end), 0)
 		from task_relation r join task tt on tt.id=r.target_task_id
 		where r.source_task_id=$1 and r.relation_type='subtask'`, taskID).Scan(&total, &completed)
 	return isSub, completed, total

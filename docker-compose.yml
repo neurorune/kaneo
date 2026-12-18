@@ -1,38 +1,26 @@
 services:
-  postgres:
-    image: postgres:16-alpine
-    restart: unless-stopped
-    environment:
-      POSTGRES_USER: kaneo
-      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-kaneo}
-      POSTGRES_DB: kaneo
-    volumes:
-      - postgres-data:/var/lib/postgresql/data
-    healthcheck:
-      test: ["CMD-SHELL", "pg_isready -U kaneo -d kaneo"]
-      interval: 5s
-      timeout: 5s
-      retries: 20
-
   kaneo:
     image: ${KANEO_IMAGE:-neurorune/kaneo:latest}
     build: .
     restart: unless-stopped
-    depends_on:
-      postgres:
-        condition: service_healthy
     environment:
-      DATABASE_URL: postgres://kaneo:${POSTGRES_PASSWORD:-kaneo}@postgres:5432/kaneo?sslmode=disable
+      DATABASE_PATH: /data/kaneo.db
+      UPLOAD_DIR: /data/uploads
       AUTH_SECRET: ${AUTH_SECRET:?AUTH_SECRET must be at least 32 characters}
       KANEO_API_URL: ${KANEO_API_URL:-http://localhost:1337}
       KANEO_CLIENT_URL: ${KANEO_CLIENT_URL:-http://localhost:1337}
       PORT: "1337"
-      UPLOAD_DIR: /app/data/uploads
+      SMTP_HOST: ${SMTP_HOST:-}
+      SMTP_PORT: ${SMTP_PORT:-587}
+      SMTP_USER: ${SMTP_USER:-}
+      SMTP_PASSWORD: ${SMTP_PASSWORD:-}
+      SMTP_FROM: ${SMTP_FROM:-}
+      SMTP_SECURE: ${SMTP_SECURE:-false}
+      SMTP_REQUIRE_TLS: ${SMTP_REQUIRE_TLS:-true}
     ports:
       - "${KANEO_PORT:-1337}:1337"
     volumes:
-      - kaneo-data:/app/data
+      - kaneo-data:/data
 
 volumes:
-  postgres-data:
   kaneo-data:

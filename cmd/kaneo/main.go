@@ -31,7 +31,7 @@ func main() {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 
-	db, err := store.Open(ctx, cfg.DatabaseURL, envInt("DB_POOL_SIZE", 10))
+	db, err := store.Open(ctx, cfg.DatabasePath, envInt("DB_POOL_SIZE", 10))
 	if err != nil {
 		log.Fatalf("database: %v", err)
 	}

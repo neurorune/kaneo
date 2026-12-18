@@ -235,7 +235,7 @@ func (s *Server) handleWorkspaceProjectAccess(w http.ResponseWriter, r *http.Req
 		return
 	}
 	rows, err := s.query(r.Context(), `select a.user_id, a.project_access,
-		coalesce((select json_agg(p.project_id) from workspace_member_project p where p.workspace_id=a.workspace_id and p.user_id=a.user_id), '[]'::json) as project_ids
+		coalesce((select json_group_array(p.project_id) from workspace_member_project p where p.workspace_id=a.workspace_id and p.user_id=a.user_id), '[]') as project_ids
 		from workspace_member_access a where a.workspace_id=$1 and a.project_access='selected'`, wsID)
 	if err != nil {
 		httpx.WriteError(w, err)

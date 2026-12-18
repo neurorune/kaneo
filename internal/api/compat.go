@@ -2,6 +2,7 @@ package api
 
 import (
 	"context"
+	"encoding/json"
 	"net/http"
 
 	"github.com/neurorune/kaneo/internal/httpx"
@@ -127,8 +128,11 @@ func (s *Server) handleCreateActivity(w http.ResponseWriter, r *http.Request) {
 		kind = "comment"
 	}
 	id := newID()
+	// dbx only converts scalars, []string and json.RawMessage: encode the map
+	// as JSON text so it is stored exactly as pgx stored it in jsonb.
+	eventData, _ := json.Marshal(body.EventData)
 	_, err = s.Pool.Exec(r.Context(), `insert into activity (id, task_id, type, created_at, updated_at, content, user_id, event_data)
-		values($1,$2,$3,now(),now(),$4,$5,$6)`, id, body.TaskID, kind, body.Message, u.ID, body.EventData)
+		values($1,$2,$3,now(),now(),$4,$5,$6)`, id, body.TaskID, kind, body.Message, u.ID, json.RawMessage(eventData))
 	if err != nil {
 		httpx.WriteError(w, httpx.Internal("Could not record activity"))
 		return

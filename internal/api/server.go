@@ -11,11 +11,10 @@ import (
 
 	"github.com/go-chi/chi/v5"
 	"github.com/go-chi/chi/v5/middleware"
-	"github.com/jackc/pgx/v5"
-	"github.com/jackc/pgx/v5/pgxpool"
 
 	"github.com/neurorune/kaneo/internal/auth"
 	"github.com/neurorune/kaneo/internal/config"
+	"github.com/neurorune/kaneo/internal/dbx"
 	"github.com/neurorune/kaneo/internal/httpx"
 	"github.com/neurorune/kaneo/internal/store"
 )
@@ -24,7 +23,7 @@ import (
 type Server struct {
 	Cfg   *config.Config
 	DB    *store.DB
-	Pool  *pgxpool.Pool
+	Pool  *dbx.Pool
 	Auth  *auth.Service
 	Store *auth.Store
 	Hub   *Hub
@@ -93,7 +92,7 @@ func (s *Server) Router() http.Handler {
 	r.Get("/api/calendar-feed/{token}/calendar.ics", s.handleCalendarICS)
 	r.Put("/api/upload/*", s.handleUpload)
 	r.Get("/api/upload/*", s.handleObjectGet)
-	r.Get("/api/asset/{id}", s.handleAsset)
+	r.With(s.loadIdentity).Get("/api/asset/{id}", s.handleAsset)
 
 	// Auth endpoints share the identity loader so get-session and the
 	// authenticated better-auth routes see the caller.
@@ -551,7 +550,7 @@ func logErr(where string, err error) {
 	if err == nil {
 		return
 	}
-	if errors.Is(err, pgx.ErrNoRows) {
+	if errors.Is(err, dbx.ErrNoRows) {
 		return
 	}
 	log.Printf("%s: %v", where, err)

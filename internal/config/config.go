@@ -16,8 +16,10 @@ import (
 )
 
 type Config struct {
-	Port        int
-	DatabaseURL string
+	Port int
+
+	// DatabasePath is the SQLite database file (or DSN).
+	DatabasePath string
 
 	// AuthSecret protects session cookies (>= 32 chars upstream).
 	AuthSecret string
@@ -99,54 +101,51 @@ func fileOrEnv(key string) string {
 	return os.Getenv(key)
 }
 
-// databaseURL derives the connection string the same way the upstream
-// launcher does: DATABASE_URL wins, otherwise POSTGRES_* pieces.
-func databaseURL() string {
+// sqlitePath normalizes a SQLite DSN to something the driver accepts. Plain
+// paths and file: DSNs pass through; sqlite:// and sqlite: prefixes are
+// stripped.
+func sqlitePath(dsn string) string {
+	switch {
+	case strings.HasPrefix(dsn, "file:"):
+		return dsn
+	case strings.HasPrefix(dsn, "sqlite://"):
+		return strings.TrimPrefix(dsn, "sqlite://")
+	case strings.HasPrefix(dsn, "sqlite:"):
+		return strings.TrimPrefix(dsn, "sqlite:")
+	default:
+		return dsn
+	}
+}
+
+// databasePath resolves the SQLite database location. DATABASE_PATH wins,
+// then SQLITE_PATH, then KANEO_DB_PATH. A DATABASE_URL is honored only when it
+// is not a PostgreSQL URL, so old Postgres settings fall back to the default
+// file instead of being mistaken for a SQLite path.
+func databasePath() string {
+	for _, key := range []string{"DATABASE_PATH", "SQLITE_PATH", "KANEO_DB_PATH"} {
+		if v := strings.TrimSpace(os.Getenv(key)); v != "" {
+			return sqlitePath(v)
+		}
+	}
 	if v := strings.TrimSpace(os.Getenv("DATABASE_URL")); v != "" {
-		return v
+		lower := strings.ToLower(v)
+		if !strings.HasPrefix(lower, "postgres://") && !strings.HasPrefix(lower, "postgresql://") {
+			return sqlitePath(v)
+		}
 	}
-	host := env("POSTGRES_HOST", "")
-	port := env("POSTGRES_PORT", "")
-	password := fileOrEnv("POSTGRES_PASSWORD")
-	user := env("POSTGRES_USER", "")
-	name := env("POSTGRES_DB", "")
-	if password == "" && host == "" && port == "" {
-		return ""
-	}
-	if host == "" {
-		host = "localhost"
-	}
-	if port == "" {
-		port = "5432"
-	}
-	if user == "" {
-		user = "kaneo"
-	}
-	if name == "" {
-		name = "kaneo"
-	}
-	u := url.URL{
-		Scheme: "postgres",
-		User:   url.UserPassword(user, password),
-		Host:   host + ":" + port,
-		Path:   "/" + name,
-	}
-	q := url.Values{}
-	q.Set("sslmode", env("POSTGRES_SSLMODE", "disable"))
-	u.RawQuery = q.Encode()
-	return u.String()
+	return "./data/kaneo.db"
 }
 
 func Load() (*Config, error) {
 	cfg := &Config{
-		Port:        envInt("PORT", envInt("API_PORT", 1337)),
-		DatabaseURL: databaseURL(),
-		AuthSecret:  fileOrEnv("AUTH_SECRET"),
-		APIURL:      strings.TrimRight(env("KANEO_API_URL", "http://localhost:1337"), "/"),
-		ClientURL:   strings.TrimRight(env("KANEO_CLIENT_URL", "http://localhost:5173"), "/"),
-		UploadDir:   env("UPLOAD_DIR", "./data/uploads"),
-		WebDir:      os.Getenv("WEB_DIR"),
-		IsCloud:     envBool("KANEO_CLOUD", false),
+		Port:         envInt("PORT", envInt("API_PORT", 1337)),
+		DatabasePath: databasePath(),
+		AuthSecret:   fileOrEnv("AUTH_SECRET"),
+		APIURL:       strings.TrimRight(env("KANEO_API_URL", "http://localhost:1337"), "/"),
+		ClientURL:    strings.TrimRight(env("KANEO_CLIENT_URL", "http://localhost:5173"), "/"),
+		UploadDir:    env("UPLOAD_DIR", "./data/uploads"),
+		WebDir:       os.Getenv("WEB_DIR"),
+		IsCloud:      envBool("KANEO_CLOUD", false),
 
 		SMTPHost:     os.Getenv("SMTP_HOST"),
 		SMTPPort:     envInt("SMTP_PORT", 587),
@@ -168,10 +167,6 @@ func Load() (*Config, error) {
 		RepoRevision: env("KANEO_REVISION", "eefc0f2cf17d09c5bb6e9edd743ffdae6cf59c73"),
 		Version:      env("KANEO_VERSION", "2.53.0"),
 		StartedAt:    time.Now(),
-	}
-
-	if cfg.DatabaseURL == "" {
-		return nil, fmt.Errorf("DATABASE_URL is not set (or POSTGRES_PASSWORD/POSTGRES_HOST)")
 	}
 
 	secret := fileOrEnv("BETTER_AUTH_SECRET")

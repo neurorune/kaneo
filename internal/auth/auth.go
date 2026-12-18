@@ -141,7 +141,7 @@ func (s *Service) ClearCookie(w http.ResponseWriter) {
 	http.SetCookie(w, &http.Cookie{Name: "better-auth.session_data", Value: "", Path: "/", MaxAge: -1})
 }
 
-// ---- persistence (implemented against *pgxpool.Pool in auth_db.go) ----
+// ---- persistence (implemented against *dbx.Pool in db.go) ----
 
 type UserRepo interface {
 	FindUserByEmail(ctx context.Context, email string) (*User, error)

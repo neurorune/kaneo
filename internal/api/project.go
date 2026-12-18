@@ -6,8 +6,7 @@ import (
 	"strconv"
 	"strings"
 
-	"github.com/jackc/pgx/v5"
-
+	"github.com/neurorune/kaneo/internal/dbx"
 	"github.com/neurorune/kaneo/internal/httpx"
 )
 
@@ -68,8 +67,8 @@ func (s *Server) handleListProjects(w http.ResponseWriter, r *http.Request) {
 	for _, row := range rows {
 		p := projectJSON(row)
 		stats, _ := s.queryOne(r.Context(), `select count(*) as total,
-			count(*) filter (where status in ('done','archived')) as completed,
-			min(due_date) filter (where due_date is not null and status not in ('done','archived')) as due_date
+			coalesce(sum(case when status in ('done','archived') then 1 else 0 end), 0) as completed,
+			min(case when due_date is not null and status not in ('done','archived') then due_date else null end) as due_date
 			from task where project_id=$1`, str(row, "id"))
 		total := num(stats, "total")
 		completed := num(stats, "completed")
@@ -517,7 +516,7 @@ func (s *Server) handleCalendarFeedLabels(w http.ResponseWriter, r *http.Request
 		return
 	}
 	defs, _ := s.query(r.Context(), `select id, name, color from label where workspace_id=$1 and task_id is null and deletion_started_at is null order by name`, wsID)
-	local, _ := s.query(r.Context(), `select distinct on (l.name) l.name, l.color from label l join task t on t.id=l.task_id where t.project_id=$1 and l.workspace_id=$2 and l.workspace_label_id is null and l.deletion_started_at is null order by l.name`, projectID, wsID)
+	local, _ := s.query(r.Context(), `select l.name, min(l.color) as color from label l join task t on t.id=l.task_id where t.project_id=$1 and l.workspace_id=$2 and l.workspace_label_id is null and l.deletion_started_at is null group by l.name order by l.name`, projectID, wsID)
 	out := make([]map[string]any, 0, len(defs)+len(local))
 	for _, row := range defs {
 		out = append(out, map[string]any{"id": row["id"], "name": row["name"], "color": row["color"], "scope": "workspace"})
@@ -539,4 +538,4 @@ func (s *Server) handleRevokeCalendarFeed(w http.ResponseWriter, r *http.Request
 	httpx.WriteJSON(w, 200, map[string]any{"success": true})
 }
 
-var _ = pgx.ErrNoRows
+var _ = dbx.ErrNoRows
