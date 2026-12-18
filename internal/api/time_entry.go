@@ -9,6 +9,8 @@ import (
 
 const timeEntryCols = `e.id, e.task_id, e.user_id, e.description, e.start_time, e.end_time, e.duration, e.created_at, e.updated_at`
 
+const maxDurationSeconds = 2_147_483_647
+
 func timeEntryJSON(row map[string]any, withUser bool) map[string]any {
 	if row == nil {
 		return nil
@@ -30,14 +32,32 @@ func timeEntryJSON(row map[string]any, withUser bool) map[string]any {
 	return out
 }
 
-func (s *Server) timeEntryAccess(w http.ResponseWriter, r *http.Request, taskID string) (string, bool) {
+// resolveDuration mirrors upstream: a running entry has a null duration, an
+// inverted range is rejected, and huge ranges are refused.
+func resolveDuration(start time.Time, end *time.Time) (*int, error) {
+	if end == nil {
+		return nil, nil
+	}
+	if start.After(*end) {
+		return nil, httpx.BadRequest("Start time cannot be after end time. Please adjust the time range.")
+	}
+	d := int(end.Sub(start).Seconds())
+	if d > maxDurationSeconds {
+		return nil, httpx.BadRequest("The time range is too long to record.")
+	}
+	return &d, nil
+}
+
+// timeEntryAccess enforces project access plus the task permission the
+// upstream route needs: task:read for reads, task:update for writes.
+func (s *Server) timeEntryAccess(w http.ResponseWriter, r *http.Request, taskID, action string) (string, bool) {
 	u := userFrom(r.Context())
 	projectID, err := s.projectOfTask(r.Context(), taskID)
 	if err != nil {
 		httpx.WriteError(w, err)
 		return "", false
 	}
-	if err := s.projectAccessAllowed(r.Context(), projectID, u.ID); err != nil {
+	if err := s.requireProjectPerm(r.Context(), projectID, u.ID, "task", action); err != nil {
 		httpx.WriteError(w, err)
 		return "", false
 	}
@@ -56,7 +76,7 @@ func (s *Server) handleCreateTimeEntry(w http.ResponseWriter, r *http.Request) {
 		httpx.WriteError(w, err)
 		return
 	}
-	projectID, ok := s.timeEntryAccess(w, r, body.TaskID)
+	projectID, ok := s.timeEntryAccess(w, r, body.TaskID, "update")
 	if !ok {
 		return
 	}
@@ -67,18 +87,24 @@ func (s *Server) handleCreateTimeEntry(w http.ResponseWriter, r *http.Request) {
 	}
 	var end *time.Time
 	if body.EndTime != nil && *body.EndTime != "" {
-		end, _ = httpx.ParseTime(*body.EndTime)
-	}
-	duration := 0
-	if end != nil {
-		duration = int(end.Sub(*start).Seconds())
-		if duration < 0 {
-			duration = 0
+		end, err = httpx.ParseTime(*body.EndTime)
+		if err != nil || end == nil {
+			httpx.WriteError(w, httpx.BadRequest("Invalid endTime"))
+			return
 		}
+	}
+	duration, err := resolveDuration(*start, end)
+	if err != nil {
+		httpx.WriteError(w, err)
+		return
+	}
+	description := ""
+	if body.Description != nil {
+		description = *body.Description
 	}
 	id := newID()
 	_, err = s.Pool.Exec(r.Context(), `insert into time_entry (id, task_id, user_id, description, start_time, end_time, duration, created_at, updated_at)
-		values($1,$2,$3,$4,$5,$6,$7,now(),now())`, id, body.TaskID, u.ID, body.Description, start, end, duration)
+		values($1,$2,$3,$4,$5,$6,$7,now(),now())`, id, body.TaskID, u.ID, description, start, end, duration)
 	if err != nil {
 		httpx.WriteError(w, httpx.Internal("Could not create time entry"))
 		return
@@ -95,7 +121,7 @@ func (s *Server) handleGetTimeEntry(w http.ResponseWriter, r *http.Request) {
 		httpx.WriteError(w, httpx.NotFound("Time entry not found"))
 		return
 	}
-	if _, ok := s.timeEntryAccess(w, r, str(row, "taskId")); !ok {
+	if _, ok := s.timeEntryAccess(w, r, str(row, "taskId"), "read"); !ok {
 		return
 	}
 	httpx.WriteJSON(w, 200, timeEntryJSON(row, false))
@@ -103,11 +129,11 @@ func (s *Server) handleGetTimeEntry(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) handleListTimeEntries(w http.ResponseWriter, r *http.Request) {
 	taskID := param(r, "taskId")
-	if _, ok := s.timeEntryAccess(w, r, taskID); !ok {
+	if _, ok := s.timeEntryAccess(w, r, taskID, "read"); !ok {
 		return
 	}
 	rows, err := s.query(r.Context(), `select `+timeEntryCols+`, u.name as user_name from time_entry e
-		left join "user" u on u.id=e.user_id where e.task_id=$1 order by e.start_time desc`, taskID)
+		left join "user" u on u.id=e.user_id where e.task_id=$1 order by e.start_time`, taskID)
 	if err != nil {
 		httpx.WriteError(w, err)
 		return
@@ -120,19 +146,14 @@ func (s *Server) handleListTimeEntries(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleUpdateTimeEntry(w http.ResponseWriter, r *http.Request) {
-	u := userFrom(r.Context())
 	id := param(r, "id")
 	row, err := s.queryOne(r.Context(), `select * from time_entry where id=$1`, id)
 	if err != nil {
 		httpx.WriteError(w, httpx.NotFound("Time entry not found"))
 		return
 	}
-	projectID, ok := s.timeEntryAccess(w, r, str(row, "taskId"))
+	projectID, ok := s.timeEntryAccess(w, r, str(row, "taskId"), "update")
 	if !ok {
-		return
-	}
-	if str(row, "userId") != u.ID {
-		httpx.WriteError(w, httpx.Forbidden("You can only edit your own time entries"))
 		return
 	}
 	var body struct {
@@ -149,16 +170,24 @@ func (s *Server) handleUpdateTimeEntry(w http.ResponseWriter, r *http.Request) {
 		httpx.WriteError(w, httpx.BadRequest("Invalid startTime"))
 		return
 	}
-	var end *time.Time
-	if body.EndTime != nil && *body.EndTime != "" {
-		end, _ = httpx.ParseTime(*body.EndTime)
-	}
-	duration := 0
-	if end != nil {
-		duration = int(end.Sub(*start).Seconds())
-		if duration < 0 {
-			duration = 0
+	// Omitting endTime keeps the stored one, so editing a description does not
+	// silently stop a running timer.
+	end := timeValue(row, "endTime")
+	if body.EndTime != nil {
+		if *body.EndTime == "" {
+			end = nil
+		} else {
+			end, err = httpx.ParseTime(*body.EndTime)
+			if err != nil || end == nil {
+				httpx.WriteError(w, httpx.BadRequest("Invalid endTime"))
+				return
+			}
 		}
+	}
+	duration, err := resolveDuration(*start, end)
+	if err != nil {
+		httpx.WriteError(w, err)
+		return
 	}
 	_, err = s.Pool.Exec(r.Context(), `update time_entry set start_time=$2, end_time=$3, description=coalesce($4,description), duration=$5, updated_at=now() where id=$1`,
 		id, start, end, body.Description, duration)
@@ -172,19 +201,14 @@ func (s *Server) handleUpdateTimeEntry(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleDeleteTimeEntry(w http.ResponseWriter, r *http.Request) {
-	u := userFrom(r.Context())
 	id := param(r, "id")
 	row, err := s.queryOne(r.Context(), `select * from time_entry where id=$1`, id)
 	if err != nil {
 		httpx.WriteError(w, httpx.NotFound("Time entry not found"))
 		return
 	}
-	projectID, ok := s.timeEntryAccess(w, r, str(row, "taskId"))
+	projectID, ok := s.timeEntryAccess(w, r, str(row, "taskId"), "update")
 	if !ok {
-		return
-	}
-	if str(row, "userId") != u.ID {
-		httpx.WriteError(w, httpx.Forbidden("You can only delete your own time entries"))
 		return
 	}
 	_, _ = s.Pool.Exec(r.Context(), `delete from time_entry where id=$1`, id)

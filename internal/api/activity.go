@@ -1,8 +1,10 @@
 package api
 
 import (
+	"context"
 	"encoding/json"
 	"net/http"
+	"regexp"
 	"strings"
 
 	"github.com/neurorune/kaneo/internal/httpx"
@@ -86,25 +88,109 @@ func (s *Server) handleWorkspaceActivity(w http.ResponseWriter, r *http.Request)
 		httpx.WriteError(w, err)
 		return
 	}
-	limit := httpx.QueryInt(r, "limit", 50, 1, 200)
-	rows, err := s.query(r.Context(), `select a.*, u.name as user_name, u.email as user_email, u.image as user_image,
-		t.title as task_title, p.name as project_name, p.slug as project_slug
+	since := now().AddDate(0, 0, -30)
+	rows, err := s.query(r.Context(), `select a.id, a.type, a.created_at, a.content, a.event_data, a.user_id,
+		au.name as user_name, au.image as user_image,
+		a.external_user_name, a.external_user_avatar, a.external_source,
+		t.id as task_id, t.title as task_title, t.number as task_number,
+		p.id as project_id, p.slug as project_slug
 		from activity a join task t on t.id=a.task_id join project p on p.id=t.project_id
-		left join "user" u on u.id=a.user_id
-		where p.workspace_id=$1 order by a.created_at desc limit $2`, wsID, limit)
+		left join "user" au on au.id=a.user_id
+		where p.workspace_id=$1 and p.archived_at is null and a.created_at >= $2
+		order by a.created_at desc, a.id desc limit 20`, wsID, since)
 	if err != nil {
 		httpx.WriteError(w, err)
 		return
 	}
+	// Status events only store slugs; attach current column names where the
+	// slug is unambiguous in that project.
+	statusNames := map[string]string{}
+	cols, _ := s.query(r.Context(), `select project_id, slug, name from "column" where project_id in (select id from project where workspace_id=$1)`, wsID)
+	for _, c := range cols {
+		key := str(c, "projectId") + "\x00" + str(c, "slug")
+		if _, exists := statusNames[key]; exists {
+			statusNames[key] = ""
+		} else {
+			statusNames[key] = str(c, "name")
+		}
+	}
 	out := make([]map[string]any, 0, len(rows))
 	for _, row := range rows {
-		item := shapeActivity(row)
-		item["taskTitle"] = row["taskTitle"]
-		item["projectName"] = row["projectName"]
-		item["projectSlug"] = row["projectSlug"]
-		out = append(out, item)
+		var eventData any
+		if raw, ok := row["eventData"].(json.RawMessage); ok {
+			_ = json.Unmarshal(raw, &eventData)
+		} else {
+			eventData = row["eventData"]
+		}
+		if str(row, "type") == "status_changed" {
+			if m, ok := eventData.(map[string]any); ok {
+				projectID := str(row, "projectId")
+				for _, pair := range [][2]string{{"oldStatus", "oldStatusName"}, {"newStatus", "newStatusName"}} {
+					if slug, ok := m[pair[0]].(string); ok {
+						if name := statusNames[projectID+"\x00"+slug]; name != "" {
+							m[pair[1]] = name
+						}
+					}
+				}
+				eventData = m
+			}
+		}
+		out = append(out, map[string]any{
+			"id":                 row["id"],
+			"type":               row["type"],
+			"createdAt":          row["createdAt"],
+			"eventData":          eventData,
+			"excerpt":            commentExcerpt(str(row, "content")),
+			"userId":             row["userId"],
+			"userName":           row["userName"],
+			"userImage":          row["userImage"],
+			"externalUserName":   row["externalUserName"],
+			"externalUserAvatar": row["externalUserAvatar"],
+			"taskId":             row["taskId"],
+			"taskTitle":          row["taskTitle"],
+			"taskNumber":         row["taskNumber"],
+			"projectId":          row["projectId"],
+			"projectSlug":        row["projectSlug"],
+		})
 	}
 	httpx.WriteJSON(w, 200, out)
+}
+
+const excerptLength = 240
+
+// commentExcerpt turns stored editor markup into a short plain-text preview.
+func commentExcerpt(content string) any {
+	if content == "" {
+		return nil
+	}
+	text := content
+	text = regexpReplaceImages(text)
+	text = regexpReplaceLinks(text)
+	text = regexpReplaceTags(text)
+	text = strings.Join(strings.Fields(text), " ")
+	if text == "" {
+		return nil
+	}
+	runes := []rune(text)
+	if len(runes) > excerptLength {
+		return strings.TrimSpace(string(runes[:excerptLength-1])) + "…"
+	}
+	return text
+}
+
+func regexpReplaceImages(s string) string {
+	re := regexp.MustCompile(`!\[[^\]]*\]\([^)]*\)`)
+	return re.ReplaceAllString(s, " ")
+}
+
+func regexpReplaceLinks(s string) string {
+	re := regexp.MustCompile(`\[([^\]]*)\]\([^)]*\)`)
+	return re.ReplaceAllString(s, "$1")
+}
+
+func regexpReplaceTags(s string) string {
+	re := regexp.MustCompile(`<[^>]*>`)
+	return re.ReplaceAllString(s, " ")
 }
 
 func (s *Server) handleCreateComment(w http.ResponseWriter, r *http.Request) {
@@ -126,6 +212,10 @@ func (s *Server) handleCreateComment(w http.ResponseWriter, r *http.Request) {
 	if content == "" {
 		content = body.Content
 	}
+	if strings.TrimSpace(content) == "" {
+		httpx.WriteError(w, httpx.BadRequest("Comment is required"))
+		return
+	}
 	projectID, err := s.projectOfTask(r.Context(), taskID)
 	if err != nil {
 		httpx.WriteError(w, err)
@@ -142,7 +232,7 @@ func (s *Server) handleCreateComment(w http.ResponseWriter, r *http.Request) {
 		httpx.WriteError(w, httpx.Internal("Could not create comment"))
 		return
 	}
-	s.notifyTaskParticipants(r, projectID, taskID, u.ID, "task_comment", "New comment")
+	s.notifyComment(r.Context(), projectID, taskID, u.ID, content)
 	s.publishProjectTask(projectID, taskID, "COMMENT_UPDATED", "")
 	row, _ := s.activityRow(r, id)
 	httpx.WriteJSON(w, 200, row)
@@ -163,13 +253,18 @@ func (s *Server) handleUpdateComment(w http.ResponseWriter, r *http.Request) {
 	if id == "" {
 		id = param(r, "id")
 	}
-	row, err := s.queryOne(r.Context(), `select * from activity where id=$1`, id)
-	if err != nil {
-		httpx.WriteError(w, httpx.NotFound("Comment not found"))
+	row, err := s.queryOne(r.Context(), `select * from activity where id=$1 and type='comment'`, id)
+	if err != nil || str(row, "userId") != u.ID {
+		httpx.WriteError(w, httpx.NotFound("Comment not found or you are not the author"))
 		return
 	}
-	if str(row, "userId") != u.ID {
-		httpx.WriteError(w, httpx.Forbidden("You can only edit your own comments"))
+	projectID, err := s.projectOfTask(r.Context(), str(row, "taskId"))
+	if err != nil {
+		httpx.WriteError(w, httpx.NotFound("Comment not found or you are not the author"))
+		return
+	}
+	if err := s.projectAccessAllowed(r.Context(), projectID, u.ID); err != nil {
+		httpx.WriteError(w, err)
 		return
 	}
 	content := body.Comment
@@ -178,6 +273,7 @@ func (s *Server) handleUpdateComment(w http.ResponseWriter, r *http.Request) {
 	}
 	_, _ = s.Pool.Exec(r.Context(), `update activity set content=$2, updated_at=now() where id=$1`, id, content)
 	fresh, _ := s.activityRow(r, id)
+	s.publishProjectTask(projectID, str(row, "taskId"), "COMMENT_UPDATED", "")
 	httpx.WriteJSON(w, 200, fresh)
 }
 
@@ -191,17 +287,24 @@ func (s *Server) handleDeleteComment(w http.ResponseWriter, r *http.Request) {
 	if id == "" {
 		id = param(r, "id")
 	}
-	row, err := s.queryOne(r.Context(), `select * from activity where id=$1`, id)
+	row, err := s.queryOne(r.Context(), `select * from activity where id=$1 and type='comment'`, id)
+	if err != nil || str(row, "userId") != u.ID {
+		httpx.WriteError(w, httpx.NotFound("Comment not found or you are not the author"))
+		return
+	}
+	projectID, err := s.projectOfTask(r.Context(), str(row, "taskId"))
 	if err != nil {
-		httpx.WriteError(w, httpx.NotFound("Comment not found"))
+		httpx.WriteError(w, httpx.NotFound("Comment not found or you are not the author"))
 		return
 	}
-	if str(row, "userId") != u.ID {
-		httpx.WriteError(w, httpx.Forbidden("You can only delete your own comments"))
+	if err := s.projectAccessAllowed(r.Context(), projectID, u.ID); err != nil {
+		httpx.WriteError(w, err)
 		return
 	}
+	shaped, _ := s.activityRow(r, id)
 	_, _ = s.Pool.Exec(r.Context(), `delete from activity where id=$1`, id)
-	httpx.WriteJSON(w, 200, map[string]any{"success": true})
+	s.publishProjectTask(projectID, str(row, "taskId"), "COMMENT_UPDATED", "")
+	httpx.WriteJSON(w, 200, shaped)
 }
 
 func (s *Server) handleListComments(w http.ResponseWriter, r *http.Request) {
@@ -216,9 +319,10 @@ func (s *Server) handleListComments(w http.ResponseWriter, r *http.Request) {
 		httpx.WriteError(w, err)
 		return
 	}
-	rows, err := s.query(r.Context(), `select c.id, c.task_id, c.user_id, c.content, c.created_at, c.updated_at,
+	rows, err := s.query(r.Context(), `select a.id, a.task_id, a.user_id, a.content, a.created_at, a.updated_at,
 		u.name as user_name, u.email as user_email, u.image as user_image
-		from comment c left join "user" u on u.id=c.user_id where c.task_id=$1 order by c.created_at`, taskID)
+		from activity a left join "user" u on u.id=a.user_id
+		where a.task_id=$1 and a.type='comment' order by a.created_at, a.id`, taskID)
 	if err != nil {
 		httpx.WriteError(w, err)
 		return
@@ -234,26 +338,90 @@ func (s *Server) handleListComments(w http.ResponseWriter, r *http.Request) {
 	httpx.WriteJSON(w, 200, out)
 }
 
-// notifyTaskParticipants inserts in-app notifications for the assignee and
-// previous commenters, excluding the actor.
-func (s *Server) notifyTaskParticipants(r *http.Request, projectID, taskID, actorID, kind, title string) {
-	ctx := r.Context()
-	rows, _ := s.query(ctx, `select distinct u.id from (
-		select assignee_id as id from task where id=$1 and assignee_id is not null
-		union select user_id as id from activity where task_id=$1 and user_id is not null
-	) users join "user" u on u.id=users.id where u.id <> $2`, taskID, actorID)
-	taskTitle := ""
-	_ = s.Pool.QueryRow(ctx, `select title from task where id=$1`, taskID).Scan(&taskTitle)
-	ws, _ := s.workspaceOfProject(ctx, projectID)
-	eventData, _ := json.Marshal(map[string]any{"taskTitle": taskTitle, "projectId": projectID, "workspaceId": ws})
-	var notifType = kind
-	var eventJSON = string(eventData)
-	for _, row := range rows {
-		id := newID()
-		_, _ = s.Pool.Exec(ctx, `insert into notification (id, title, content, type, is_read, resource_id, resource_type, created_at, updated_at, user_id, event_data)
-			values($1,$2,null,$3,false,$4,'task',now(),now(),$5,$6)`, id, title, notifType, taskID, str(row, "id"), eventJSON)
-		s.Hub.PublishUser(str(row, "id"), map[string]any{"type": "NOTIFICATION_CREATED", "notificationId": id})
+// parseMentionIDs extracts ids from the editor's mention markup.
+func parseMentionIDs(content string) []string {
+	seen := map[string]bool{}
+	out := []string{}
+	add := func(id string) {
+		id = strings.TrimSpace(id)
+		if id != "" && !seen[id] {
+			seen[id] = true
+			out = append(out, id)
+		}
 	}
+	for _, m := range mentionTagPattern.FindAllStringSubmatch(content, -1) {
+		add(m[1])
+	}
+	for _, tag := range spanTagPattern.FindAllString(content, -1) {
+		if !strings.Contains(tag, `data-type="kaneo-mention"`) {
+			continue
+		}
+		if m := tagIDPattern.FindStringSubmatch(tag); m != nil {
+			add(m[1])
+		}
+	}
+	return out
 }
 
-var _ = strings.TrimSpace
+var (
+	mentionTagPattern = regexp.MustCompile(`(?is)<kaneo-mention[^>]*\bid="([^"]+)"`)
+	spanTagPattern    = regexp.MustCompile(`(?is)<span[^>]*>`)
+	tagIDPattern      = regexp.MustCompile(`(?is)\b(?:data-)?id="([^"]+)"`)
+)
+
+// notifyMentions notifies workspace members newly mentioned in content and
+// returns the ids it handled.
+func (s *Server) notifyMentions(ctx context.Context, projectID, taskID, actorID, before, after string) map[string]bool {
+	handled := map[string]bool{}
+	previous := map[string]bool{}
+	for _, id := range parseMentionIDs(before) {
+		previous[id] = true
+	}
+	for _, id := range parseMentionIDs(after) {
+		if id == actorID || previous[id] {
+			continue
+		}
+		if _, _, err := s.requireWorkspaceMembership(ctx, mustWorkspaceID(ctx, s, projectID), id); err != nil {
+			continue
+		}
+		if s.projectAccessAllowed(ctx, projectID, id) != nil {
+			continue
+		}
+		s.pushNotification(ctx, id, "task_mention", "", map[string]any{
+			"taskTitle":     taskTitle(ctx, s, taskID),
+			"projectId":     projectID,
+			"workspaceId":   mustWorkspaceID(ctx, s, projectID),
+			"mentionerName": "",
+		}, taskID, "task")
+		handled[id] = true
+	}
+	return handled
+}
+
+func taskTitle(ctx context.Context, s *Server, taskID string) string {
+	var title string
+	_ = s.Pool.QueryRow(ctx, `select title from task where id=$1`, taskID).Scan(&title)
+	return title
+}
+
+func mustWorkspaceID(ctx context.Context, s *Server, projectID string) string {
+	ws, _ := s.workspaceOfProject(ctx, projectID)
+	return ws
+}
+
+// notifyComment mirrors upstream: mentioned members get task_mention, and the
+// assignee gets task_comment unless already mentioned.
+func (s *Server) notifyComment(ctx context.Context, projectID, taskID, actorID, content string) {
+	handled := s.notifyMentions(ctx, projectID, taskID, actorID, "", content)
+	var assignee string
+	_ = s.Pool.QueryRow(ctx, `select coalesce(assignee_id,'') from task where id=$1`, taskID).Scan(&assignee)
+	if assignee == "" || assignee == actorID || handled[assignee] {
+		return
+	}
+	s.pushNotification(ctx, assignee, "task_comment", "", map[string]any{
+		"taskTitle":      taskTitle(ctx, s, taskID),
+		"projectId":      projectID,
+		"workspaceId":    mustWorkspaceID(ctx, s, projectID),
+		"commentPreview": truncateRunes(content, 160),
+	}, taskID, "task")
+}

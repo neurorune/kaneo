@@ -52,6 +52,9 @@ func main() {
 	}
 
 	server := api.New(cfg, db, webHandler)
+	// Due-date reminder delivery runs in the background for the server's
+	// lifetime; KANEO_DISABLE_SCHEDULER=1 turns it off.
+	server.StartNotificationScheduler(ctx)
 	httpServer := &http.Server{
 		Addr:              ":" + strconv.Itoa(cfg.Port),
 		Handler:           server.Router(),

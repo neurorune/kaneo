@@ -15,9 +15,10 @@ database or object store is required.
 | --- | --- |
 | Go build / vet / test | pass |
 | SQLite schema | 54 tables, 463 columns, 110 indexes (30 unique), 71 foreign keys |
-| Migrations | one embedded `0000_init`, tracked in `kaneo_go_migrations` |
-| API smoke test | 134/134 checks pass |
-| Browser flow (Playwright) | 13/13 steps pass, zero page errors |
+| Migrations | embedded `0000_init` + `0001_backfill_instance_admin`, tracked in `kaneo_go_migrations` |
+| Full API/workflow suite | 422/422 checks pass (1 environment-limited skip) |
+| Full Playwright route/flow suite | 66/66 steps pass, zero page errors |
+| Go tests | unit/integration tests across API, dbx, config pass |
 | Web application | upstream v2.53.0 bundle served same-origin, no source changes |
 | Packaging | multi-stage Dockerfile, non-root UID/GID 10001:10001, volume `/data` |
 
@@ -26,6 +27,9 @@ database or object store is required.
 - `migrations/sqlite/0000_init.sql` is generated from the upstream Drizzle
   snapshot `0080` and embeds the full schema (tables, columns, indexes, unique
   constraints, foreign keys).
+- `migrations/sqlite/0001_backfill_instance_admin.sql` mirrors upstream 0054 so
+  existing installations without an instance admin promote the earliest real
+  account once.
 - The migration runner records each applied version and its content hash in
   `kaneo_go_migrations` and skips already-applied migrations, so startup on an
   existing database is idempotent. `KANEO_SKIP_MIGRATIONS=1` disables it.
@@ -41,18 +45,22 @@ database or object store is required.
 
 ## Verified checks
 
-- `go build ./cmd/kaneo`, `go vet ./...`, `go test ./...` pass; `internal/dbx`
-  unit tests pass.
-- API smoke test (`/tmp/opencode/kaneo-sqlite-tests/api-smoke.py`): 134/134
-  checks against a local server backed by SQLite.
-- Playwright UI flow (`/tmp/opencode/kaneo-sqlite-tests/ui-flow.mjs`): 13/13
-  steps covering signup, onboarding, project/task UI, task edit
-  (title/status/priority), label + comment, custom field, visibility/public
-  page, calendar feed, API key, and search. Zero page errors.
-- Restart persistence: starting the binary twice against the same database file
-  applied `0000_init` once (second start applied no migrations), kept 54 app
-  tables plus `kaneo_go_migrations`, and left `journal_mode=wal`.
-- The smoke and UI scripts above are test artefacts, not part of the repository.
+- `go build ./cmd/kaneo`, `go vet ./...`, `go test ./...` pass, including
+  dbx, config, websocket, storage, permissions, notification, admin and auth
+  integration tests.
+- Full API/workflow suite: 422 checks passed, 0 failed, 1 skipped
+  (valid-token reset link requires SMTP; email reset/verification flows are
+  covered by Go integration tests with a local SMTP stub). Covers auth, OTP,
+  invitations, roles, workspaces, projects, tasks, labels, custom fields,
+  relations, comments, time entries, workflow rules, notifications,
+  preferences, search, calendar feeds, uploads/assets/avatars, admin CRUD and
+  actions, integrations, public pages, API keys and WebSocket events.
+- Full Playwright suite: 66/66 routes and flows passed, including every
+  settings page, all admin pages, auth pages, invitation/device/MCP/public
+  pages, onboarding, project/task creation/editing/comments/search and
+  sign-out/sign-in, with zero page errors.
+- Restart persistence and migration idempotence verified against SQLite.
+- The test suites are external artefacts, not part of the repository.
 
 ## Known notes
 
@@ -93,10 +101,12 @@ database or object store is required.
 - Caddy site `/etc/caddy/conf.d/kaneo.caddy`, access log
   `/var/log/caddy/kaneo-access.log`; HTTPS verified for `/api/health`,
   `/api/config`, `/api/instance/status`, SPA root and JS assets.
-- SMTP configured via `smtp.purelymail.com:587` (STARTTLS) with
-  `hello@mirainikki.xyz`; credentials are stored only in the mode-600 `.env`
-  on synteq and never in the repository. SMTP authentication was verified from
-  synteq.
+- SMTP configured via `smtp.purelymail.com:587` (STARTTLS) with sender
+  `Kaneo <hello@mirainikki.xyz>`; credentials are stored only in the mode-600
+  `.env` on synteq and never in the repository. SMTP authentication was
+  verified from synteq.
+- Live database has `0000_init` and `0001_backfill_instance_admin` applied;
+  existing first account promoted to instance admin.
 - Source repository: private `https://github.com/neurorune/kaneo`.
 
 ## Checks
@@ -106,7 +116,7 @@ go build ./cmd/kaneo                          pass
 go vet ./...                                  clean
 go test ./...                                 pass
 SQLite schema apply (twice, foreign_keys=ON)   pass
-API smoke test                                134/134
-Playwright UI flow                            13/13
+Full API/workflow suite                       422/422 (1 skipped)
+Full Playwright suite                         66/66
 Restart on existing database                  no-op migrations, WAL kept
 ```

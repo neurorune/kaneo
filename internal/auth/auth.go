@@ -24,9 +24,11 @@ import (
 )
 
 const (
-	CookieName       = "better-auth.session_token"
-	SessionLifetime  = 7 * 24 * time.Hour
-	sessionFreshness = 24 * time.Hour
+	CookieName      = "better-auth.session_token"
+	SessionLifetime = 7 * 24 * time.Hour
+	// SessionRefreshAge mirrors better-auth's default session updateAge: a
+	// session in use is refreshed (and its expiry extended) about once a day.
+	SessionRefreshAge = 24 * time.Hour
 )
 
 // Service provides the cookie signing primitives. Database access lives in
@@ -152,6 +154,7 @@ type UserRepo interface {
 	CreateSession(ctx context.Context, s *Session, ip, ua string) error
 	GetSession(ctx context.Context, token string) (*Session, *User, error)
 	TouchSession(ctx context.Context, id string) error
+	RefreshSession(ctx context.Context, id string, expiresAt time.Time) error
 	DeleteSession(ctx context.Context, id string) error
 	DeleteUserSessions(ctx context.Context, userID string) error
 	ListUserSessions(ctx context.Context, userID string) ([]Session, error)

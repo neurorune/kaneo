@@ -210,7 +210,7 @@ func (s *Server) requireWorkspaceMembership(ctx context.Context, workspaceID str
 	row, err := s.queryOne(ctx, `select role from workspace_member where workspace_id=$1 and user_id=$2 limit 1`, workspaceID, userID)
 	if errors.Is(err, dbx.ErrNoRows) {
 		var admin bool
-		_ = s.Pool.QueryRow(ctx, `select coalesce(role,'') like '%admin%' from "user" where id=$1`, userID).Scan(&admin)
+		_ = s.Pool.QueryRow(ctx, `select (','||coalesce(role,'')||',') like '%,admin,%' from "user" where id=$1`, userID).Scan(&admin)
 		if admin {
 			return "admin", ws, nil
 		}
@@ -281,7 +281,7 @@ func (s *Server) hasPermission(ctx context.Context, workspaceID, userID, resourc
 	row, err := s.queryOne(ctx, `select role from workspace_member where workspace_id=$1 and user_id=$2`, workspaceID, userID)
 	if err != nil {
 		var admin bool
-		_ = s.Pool.QueryRow(ctx, `select coalesce(role,'') like '%admin%' from "user" where id=$1`, userID).Scan(&admin)
+		_ = s.Pool.QueryRow(ctx, `select (','||coalesce(role,'')||',') like '%,admin,%' from "user" where id=$1`, userID).Scan(&admin)
 		if admin {
 			return true
 		}
@@ -310,7 +310,9 @@ func (s *Server) hasPermission(ctx context.Context, workspaceID, userID, resourc
 			return true
 		}
 	}
-	return false
+	// Instance administrators can do everything even in a workspace where
+	// their explicit workspace role is narrower.
+	return s.isInstanceAdmin(ctx, userID)
 }
 
 func builtinAllows(role, resource, action string) bool {
@@ -400,15 +402,92 @@ func slugify(s string) string {
 	return out
 }
 
+// splitRoles splits a stored comma separated instance/workspace role list.
+func splitRoles(role string) []string {
+	out := []string{}
+	for _, name := range strings.Split(role, ",") {
+		if name = strings.TrimSpace(name); name != "" {
+			out = append(out, name)
+		}
+	}
+	return out
+}
+
+// instanceAdminRole reports whether a role list contains the built-in admin
+// role. Matching the exact list entry avoids treating "superadmin" as admin.
+func instanceAdminRole(role string) bool {
+	for _, name := range splitRoles(role) {
+		if name == "admin" {
+			return true
+		}
+	}
+	return false
+}
+
+// roleListContains reports whether a comma separated role list has name.
+func roleListContains(role, name string) bool {
+	for _, candidate := range splitRoles(role) {
+		if candidate == name {
+			return true
+		}
+	}
+	return false
+}
+
+// isInstanceAdmin reads the caller's instance role fresh from the database.
+func (s *Server) isInstanceAdmin(ctx context.Context, userID string) bool {
+	var role *string
+	if err := s.Pool.QueryRow(ctx, `select role from "user" where id=$1`, userID).Scan(&role); err != nil {
+		return false
+	}
+	return role != nil && instanceAdminRole(*role)
+}
+
+// hasPendingInvitation reports whether invitationID is a usable invitation:
+// pending, unexpired and for a workspace that is not archived.
+func (s *Server) hasPendingInvitation(ctx context.Context, invitationID string) bool {
+	if strings.TrimSpace(invitationID) == "" {
+		return false
+	}
+	row, err := s.queryOne(ctx, `select i.id from invitation i join workspace w on w.id=i.workspace_id
+		where i.id=$1 and i.status='pending' and i.expires_at > now() and w.archived_at is null`, invitationID)
+	return err == nil && row != nil
+}
+
+// registrationEnabled mirrors the upstream registration policy: the first
+// real account always bootstraps the instance, a valid invitation bypasses a
+// closed registration, and password registration also needs the login form.
 func (s *Server) registrationEnabled(r *http.Request) bool {
-	var enabled bool = true
-	var passwordEnabled bool = true
-	var requireVerification bool
-	_ = s.Pool.QueryRow(r.Context(), `select coalesce((select registration_enabled from instance_settings order by updated_at desc limit 1), true),
-		coalesce((select password_registration_enabled from instance_settings order by updated_at desc limit 1), true),
-		coalesce((select require_email_verification from instance_settings order by updated_at desc limit 1), false)`).
-		Scan(&enabled, &passwordEnabled, &requireVerification)
-	return enabled && passwordEnabled
+	ctx := r.Context()
+	var realUsers int
+	if err := s.Pool.QueryRow(ctx, `select count(*) from "user" where coalesce(is_anonymous,0)=0`).Scan(&realUsers); err == nil && realUsers == 0 {
+		return true
+	}
+	st := s.instanceSettings(ctx)
+	if !boolean(st, "registrationEnabled") {
+		headerID := r.Header.Get("x-invitation-id")
+		return s.hasPendingInvitation(ctx, r.URL.Query().Get("invitationId")) || s.hasPendingInvitation(ctx, headerID)
+	}
+	if !boolean(st, "passwordRegistrationEnabled") {
+		return false
+	}
+	return !s.Cfg.DisableLoginForm
+}
+
+// workspaceCreationAllowed reports whether userID may create a workspace:
+// always unless creation is restricted, in which case only instance admins.
+func (s *Server) workspaceCreationAllowed(ctx context.Context, userID string) bool {
+	if !boolean(s.instanceSettings(ctx), "workspaceCreationRestricted") {
+		return true
+	}
+	return s.isInstanceAdmin(ctx, userID)
+}
+
+// escapeLike escapes LIKE wildcards so user search text is matched literally.
+func escapeLike(s string) string {
+	s = strings.ReplaceAll(s, `\`, `\\`)
+	s = strings.ReplaceAll(s, `%`, `\%`)
+	return strings.ReplaceAll(s, `_`, `\_`)
 }
 
 func (s *Server) handleGithubAppInfo(w http.ResponseWriter, r *http.Request) {

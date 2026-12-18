@@ -9,6 +9,27 @@ import (
 
 const columnCols = `id, project_id, name, slug, position, icon, color, is_final, created_at, updated_at`
 
+// virtualStatuses are task statuses that do not map to a workflow column.
+var virtualStatuses = []string{"planned", "archived"}
+
+func isVirtualStatus(status string) bool {
+	for _, v := range virtualStatuses {
+		if v == status {
+			return true
+		}
+	}
+	return false
+}
+
+func hasAlphanumeric(s string) bool {
+	for _, r := range s {
+		if (r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z') || (r >= '0' && r <= '9') {
+			return true
+		}
+	}
+	return false
+}
+
 func (s *Server) handleListColumns(w http.ResponseWriter, r *http.Request) {
 	u := userFrom(r.Context())
 	projectID := param(r, "projectId")
@@ -27,7 +48,7 @@ func (s *Server) handleListColumns(w http.ResponseWriter, r *http.Request) {
 func (s *Server) handleCreateColumn(w http.ResponseWriter, r *http.Request) {
 	u := userFrom(r.Context())
 	projectID := param(r, "projectId")
-	if err := s.projectAccessAllowed(r.Context(), projectID, u.ID); err != nil {
+	if err := s.requireProjectPerm(r.Context(), projectID, u.ID, "project", "update"); err != nil {
 		httpx.WriteError(w, err)
 		return
 	}
@@ -42,11 +63,15 @@ func (s *Server) handleCreateColumn(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	name := strings.TrimSpace(body.Name)
-	if name == "" {
-		httpx.WriteError(w, httpx.BadRequest("Name is required"))
+	if name == "" || !hasAlphanumeric(name) {
+		httpx.WriteError(w, httpx.BadRequest("Column name must contain at least one alphanumeric character"))
 		return
 	}
 	slug := slugify(name)
+	if isVirtualStatus(slug) {
+		httpx.WriteError(w, httpx.NewError(409, `Column slug "`+slug+`" is reserved for virtual task statuses`))
+		return
+	}
 	base := slug
 	for i := 2; ; i++ {
 		var exists bool
@@ -78,7 +103,7 @@ func (s *Server) handleUpdateColumn(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	u := userFrom(r.Context())
-	if err := s.projectAccessAllowed(r.Context(), str(row, "projectId"), u.ID); err != nil {
+	if err := s.requireProjectPerm(r.Context(), str(row, "projectId"), u.ID, "project", "update"); err != nil {
 		httpx.WriteError(w, err)
 		return
 	}
@@ -92,19 +117,16 @@ func (s *Server) handleUpdateColumn(w http.ResponseWriter, r *http.Request) {
 		httpx.WriteError(w, err)
 		return
 	}
-	slug := str(row, "slug")
-	if body.Name != nil && strings.TrimSpace(*body.Name) != "" {
-		slug = slugify(*body.Name)
+	if body.Name != nil && (strings.TrimSpace(*body.Name) == "" || !hasAlphanumeric(*body.Name)) {
+		httpx.WriteError(w, httpx.BadRequest("Column name must contain at least one alphanumeric character"))
+		return
 	}
-	_, err = s.Pool.Exec(r.Context(), `update "column" set name=coalesce($2,name), icon=$3, color=$4, is_final=coalesce($5,is_final), slug=$6, updated_at=now() where id=$1`,
-		id, body.Name, body.Icon, body.Color, body.IsFinal, slug)
+	// The slug is also the task status, so a rename deliberately keeps it.
+	_, err = s.Pool.Exec(r.Context(), `update "column" set name=coalesce($2,name), icon=$3, color=$4, is_final=coalesce($5,is_final), updated_at=now() where id=$1`,
+		id, body.Name, body.Icon, body.Color, body.IsFinal)
 	if err != nil {
 		httpx.WriteError(w, httpx.Internal("Could not update column"))
 		return
-	}
-	if body.Name != nil {
-		// Tasks store the column slug as their status.
-		_, _ = s.Pool.Exec(r.Context(), `update task set status=$2, updated_at=now() where column_id=$1`, id, slug)
 	}
 	fresh, _ := s.queryOne(r.Context(), `select `+columnCols+` from "column" where id=$1`, id)
 	s.publishProject("", str(row, "projectId"), "PROJECT_UPDATED", nil)
@@ -120,33 +142,31 @@ func (s *Server) handleDeleteColumn(w http.ResponseWriter, r *http.Request) {
 	}
 	u := userFrom(r.Context())
 	projectID := str(row, "projectId")
-	if err := s.projectAccessAllowed(r.Context(), projectID, u.ID); err != nil {
+	if err := s.requireProjectPerm(r.Context(), projectID, u.ID, "project", "update"); err != nil {
 		httpx.WriteError(w, err)
 		return
 	}
-	var remaining int
-	_ = s.Pool.QueryRow(r.Context(), `select count(*) from "column" where project_id=$1`, projectID).Scan(&remaining)
-	if remaining <= 1 {
-		httpx.WriteError(w, httpx.BadRequest("A project needs at least one column"))
+	// Upstream refuses to delete a column that still holds tasks; the caller
+	// has to move or delete them first.
+	var taskCount int
+	_ = s.Pool.QueryRow(r.Context(), `select count(*) from task where column_id=$1`, id).Scan(&taskCount)
+	if taskCount > 0 {
+		httpx.WriteError(w, httpx.NewError(409, "Cannot delete column that contains tasks. Move or delete tasks first."))
 		return
 	}
-	// Move tasks to the first remaining column before removing this one.
-	var fallbackID, fallbackSlug string
-	_ = s.Pool.QueryRow(r.Context(), `select id, slug from "column" where project_id=$1 and id<>$2 order by position, id limit 1`, projectID, id).Scan(&fallbackID, &fallbackSlug)
-	_, _ = s.Pool.Exec(r.Context(), `update task set column_id=$2, status=$3 where column_id=$1`, id, fallbackID, fallbackSlug)
 	_, err = s.Pool.Exec(r.Context(), `delete from "column" where id=$1`, id)
 	if err != nil {
 		httpx.WriteError(w, httpx.Internal("Could not delete column"))
 		return
 	}
 	s.publishProject("", projectID, "PROJECT_UPDATED", nil)
-	httpx.WriteJSON(w, 200, map[string]any{"success": true})
+	httpx.WriteJSON(w, 200, row)
 }
 
 func (s *Server) handleReorderColumns(w http.ResponseWriter, r *http.Request) {
 	u := userFrom(r.Context())
 	projectID := param(r, "projectId")
-	if err := s.projectAccessAllowed(r.Context(), projectID, u.ID); err != nil {
+	if err := s.requireProjectPerm(r.Context(), projectID, u.ID, "project", "update"); err != nil {
 		httpx.WriteError(w, err)
 		return
 	}
@@ -159,6 +179,14 @@ func (s *Server) handleReorderColumns(w http.ResponseWriter, r *http.Request) {
 	if err := s.body(r, &body); err != nil {
 		httpx.WriteError(w, err)
 		return
+	}
+	for _, c := range body.Columns {
+		var ok bool
+		_ = s.Pool.QueryRow(r.Context(), `select exists(select 1 from "column" where id=$1 and project_id=$2)`, c.ID, projectID).Scan(&ok)
+		if !ok {
+			httpx.WriteError(w, httpx.BadRequest("Column "+c.ID+" does not belong to this project"))
+			return
+		}
 	}
 	for _, c := range body.Columns {
 		_, _ = s.Pool.Exec(r.Context(), `update "column" set position=$2, updated_at=now() where id=$1 and project_id=$3`, c.ID, c.Position, projectID)

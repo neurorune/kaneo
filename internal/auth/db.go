@@ -46,6 +46,9 @@ func (s *Store) CreateUser(ctx context.Context, u *User, password string) error 
 	now := time.Now().UTC()
 	u.CreatedAt, u.UpdatedAt = now, now
 	role := "user"
+	if u.Role != nil && *u.Role != "" {
+		role = *u.Role
+	}
 	u.Role = &role
 	if u.IsAnonymous == nil {
 		v := false
@@ -119,7 +122,8 @@ func (s *Store) GetSession(ctx context.Context, token string) (*Session, *User, 
 	if err != nil {
 		return nil, nil, err
 	}
-	if sess.ExpiresAt.Before(time.Now()) {
+	if !sess.ExpiresAt.After(time.Now()) {
+		_ = s.DeleteSession(ctx, sess.ID)
 		return nil, nil, ErrNotFound
 	}
 	u, err := s.FindUserByID(ctx, sess.UserID)
@@ -132,6 +136,22 @@ func (s *Store) GetSession(ctx context.Context, token string) (*Session, *User, 
 func (s *Store) TouchSession(ctx context.Context, id string) error {
 	_, err := s.Pool.Exec(ctx, `update session set updated_at=now() where id=$1`, id)
 	return err
+}
+
+// RefreshSession extends a session's expiry and records the activity, matching
+// better-auth's sliding session refresh. It refuses to revive an expired
+// session.
+func (s *Store) RefreshSession(ctx context.Context, id string, expiresAt time.Time) error {
+	now := time.Now().UTC()
+	tag, err := s.Pool.Exec(ctx, `update session set expires_at=$2, updated_at=$3 where id=$1 and expires_at > $3`,
+		id, expiresAt, now)
+	if err != nil {
+		return err
+	}
+	if tag.RowsAffected() == 0 {
+		return ErrNotFound
+	}
+	return nil
 }
 
 func (s *Store) DeleteSession(ctx context.Context, id string) error {

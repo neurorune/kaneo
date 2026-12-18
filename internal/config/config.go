@@ -44,14 +44,19 @@ type Config struct {
 	SMTPTLS      bool
 	SMTPStartTLS bool
 
-	DisableGuestAccess      bool
-	DisableEmailOTPSignIn   bool
-	GithubOAuthClientID     string
-	GithubOAuthClientSecret string
-	GoogleClientID          string
-	GoogleClientSecret      string
-	DiscordClientID         string
-	DiscordClientSecret     string
+	DisableGuestAccess          bool
+	DisableEmailOTPSignIn       bool
+	DisableRegistration         bool
+	DisablePasswordRegistration bool
+	DisableWorkspaceCreation    bool
+	DisableLoginForm            bool
+	DemoMode                    bool
+	GithubOAuthClientID         string
+	GithubOAuthClientSecret     string
+	GoogleClientID              string
+	GoogleClientSecret          string
+	DiscordClientID             string
+	DiscordClientSecret         string
 
 	RepoRevision string
 	Version      string
@@ -155,14 +160,19 @@ func Load() (*Config, error) {
 		SMTPTLS:      envBool("SMTP_SECURE", false),
 		SMTPStartTLS: envBool("SMTP_REQUIRE_TLS", true),
 
-		DisableGuestAccess:      envBool("DISABLE_GUEST_ACCESS", false),
-		DisableEmailOTPSignIn:   envBool("DISABLE_EMAIL_OTP_SIGN_IN", false),
-		GithubOAuthClientID:     env("GITHUB_OAUTH_CLIENT_ID", os.Getenv("GITHUB_CLIENT_ID")),
-		GithubOAuthClientSecret: env("GITHUB_OAUTH_CLIENT_SECRET", os.Getenv("GITHUB_CLIENT_SECRET")),
-		GoogleClientID:          os.Getenv("GOOGLE_CLIENT_ID"),
-		GoogleClientSecret:      os.Getenv("GOOGLE_CLIENT_SECRET"),
-		DiscordClientID:         os.Getenv("DISCORD_CLIENT_ID"),
-		DiscordClientSecret:     os.Getenv("DISCORD_CLIENT_SECRET"),
+		DisableGuestAccess:          envBool("DISABLE_GUEST_ACCESS", false),
+		DisableEmailOTPSignIn:       envBool("DISABLE_EMAIL_OTP_SIGN_IN", false),
+		DisableRegistration:         envBool("DISABLE_REGISTRATION", false),
+		DisablePasswordRegistration: envBool("DISABLE_PASSWORD_REGISTRATION", false),
+		DisableWorkspaceCreation:    envBool("DISABLE_WORKSPACE_CREATION", false),
+		DisableLoginForm:            envBool("DISABLE_LOGIN_FORM", false),
+		DemoMode:                    envBool("DEMO_MODE", false),
+		GithubOAuthClientID:         env("GITHUB_OAUTH_CLIENT_ID", os.Getenv("GITHUB_CLIENT_ID")),
+		GithubOAuthClientSecret:     env("GITHUB_OAUTH_CLIENT_SECRET", os.Getenv("GITHUB_CLIENT_SECRET")),
+		GoogleClientID:              os.Getenv("GOOGLE_CLIENT_ID"),
+		GoogleClientSecret:          os.Getenv("GOOGLE_CLIENT_SECRET"),
+		DiscordClientID:             os.Getenv("DISCORD_CLIENT_ID"),
+		DiscordClientSecret:         os.Getenv("DISCORD_CLIENT_SECRET"),
 
 		RepoRevision: env("KANEO_REVISION", "eefc0f2cf17d09c5bb6e9edd743ffdae6cf59c73"),
 		Version:      env("KANEO_VERSION", "2.53.0"),

@@ -6,6 +6,7 @@ import (
 	"errors"
 	"log"
 	"net/http"
+	"strconv"
 	"strings"
 	"time"
 
@@ -93,6 +94,13 @@ func (s *Server) Router() http.Handler {
 	r.Put("/api/upload/*", s.handleUpload)
 	r.Get("/api/upload/*", s.handleObjectGet)
 	r.With(s.loadIdentity).Get("/api/asset/{id}", s.handleAsset)
+	// Avatars are public and immutable: the id changes when the image does.
+	r.Get("/api/user/avatar/{id}", s.handleUserAvatarByID)
+	// Server-to-server and OAuth metadata endpoints authenticate themselves.
+	r.Post("/api/tangled-integration/webhook/{integrationId}", s.handleTangledWebhook)
+	r.Get("/api/mcp/authorize", s.handleIntegrationMutation)
+	r.Get("/api/mcp/authorize/request/{requestId}", s.handleMcpAuthorizationRequest)
+	r.Post("/api/mcp/register", s.handleMcpRegister)
 
 	// Auth endpoints share the identity loader so get-session and the
 	// authenticated better-auth routes see the caller.
@@ -271,7 +279,6 @@ func (s *Server) Router() http.Handler {
 		r.Get("/api/search", s.handleSearch)
 		r.Get("/api/oauth/id-token", s.handleOAuthIDToken)
 		r.Get("/api/user/me", s.handleMe)
-		r.Get("/api/user/avatar/{id}", s.handleUserAvatarByID)
 		r.Put("/api/user/avatar", s.handleUploadAvatar)
 		r.Delete("/api/user/avatar", s.handleDeleteAvatar)
 		r.Get("/api/user/sessions", s.handleListSessions)
@@ -294,7 +301,8 @@ func (s *Server) Router() http.Handler {
 		r.Post("/api/pending-label-deletions/{id}/confirm", s.handleConfirmLabel)
 
 		// Instance permissions are readable by every signed-in user; regular
-		r.Get("/api/admin/access", s.handleAdminAccess)
+		// API keys are not user sessions and are rejected here.
+		r.With(s.requireUserSession).Get("/api/admin/access", s.handleAdminAccess)
 
 		r.Route("/api/admin", func(r chi.Router) {
 			r.Use(s.requireAdmin)
@@ -375,11 +383,7 @@ func (s *Server) Router() http.Handler {
 		r.Get("/api/integration-sync/project/{projectId}/{provider}/links/{linkId}/review", s.handleIntegrationSyncReview)
 		r.Post("/api/integration-sync/project/{projectId}/{provider}/links/{linkId}/resume", s.handleIntegrationSyncResume)
 		r.Get("/api/tangled-integration/project/{projectId}/outcome", s.handleTangledOutcome)
-		r.Post("/api/tangled-integration/webhook/{integrationId}", s.handleTangledWebhook)
-		r.Get("/api/mcp/authorize", s.handleIntegrationMutation)
-		r.Get("/api/mcp/authorize/request/{requestId}", s.handleMcpAuthorizationRequest)
 		r.Post("/api/mcp/authorize/request/{requestId}", s.handleMcpAuthorizationRequest)
-		r.Post("/api/mcp/register", s.handleMcpRegister)
 		r.Post("/api/gitea-integration/import-issues", s.handleUnsupportedIntegration)
 		r.Post("/api/gitlab-integration/import-issues", s.handleUnsupportedIntegration)
 		r.Route("/api/github-integration/project/{projectId}", func(r chi.Router) {
@@ -426,11 +430,12 @@ func (s *Server) cors(next http.Handler) http.Handler {
 		if origin != "" && (allowed[origin] || origin == s.Cfg.APIURL) {
 			w.Header().Set("Access-Control-Allow-Origin", origin)
 			w.Header().Set("Access-Control-Allow-Credentials", "true")
+			w.Header().Set("Access-Control-Expose-Headers", "Retry-After, X-RateLimit-Limit, X-RateLimit-Remaining, X-RateLimit-Reset")
 			w.Header().Set("Vary", "Origin")
 		}
 		if r.Method == http.MethodOptions {
 			w.Header().Set("Access-Control-Allow-Methods", "GET, POST, PUT, PATCH, DELETE, OPTIONS")
-			w.Header().Set("Access-Control-Allow-Headers", "Content-Type, Authorization, X-API-Key, X-Kaneo-Window-Id")
+			w.Header().Set("Access-Control-Allow-Headers", "Content-Type, Authorization, X-API-Key, X-Kaneo-Window-Id, X-Invitation-Id, X-Turnstile-Token")
 			w.Header().Set("Access-Control-Max-Age", "600")
 			w.WriteHeader(http.StatusNoContent)
 			return
@@ -439,33 +444,55 @@ func (s *Server) cors(next http.Handler) http.Handler {
 	})
 }
 
-// loadIdentity resolves a session cookie or API key, but never rejects.
+// loadIdentity resolves a session cookie, bearer session or API key. It never
+// rejects unauthenticated callers; banned users and exhausted API keys are the
+// exceptions, matching the upstream auth middleware.
 func (s *Server) loadIdentity(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		ctx := r.Context()
 		var id identity
 
-		// API key authentication (MCP / CLI).
-		key := r.Header.Get("X-API-Key")
-		if key == "" {
-			if h := r.Header.Get("Authorization"); strings.HasPrefix(h, "Bearer ") {
-				bearer := strings.TrimSpace(strings.TrimPrefix(h, "Bearer "))
-				if !strings.HasPrefix(bearer, "ey") && bearer != "" {
-					key = bearer
-				}
-			}
+		bearer := ""
+		if h := r.Header.Get("Authorization"); strings.HasPrefix(h, "Bearer ") {
+			bearer = strings.TrimSpace(strings.TrimPrefix(h, "Bearer "))
+		}
+
+		// API key authentication (MCP / CLI). The X-API-Key header wins; a
+		// Bearer value is also tried as a key for clients that send it there.
+		key := strings.TrimSpace(r.Header.Get("X-API-Key"))
+		if key == "" && bearer != "" && !strings.HasPrefix(bearer, "ey") {
+			key = bearer
 		}
 		if key != "" {
-			hash := auth.HashAPIKey(key)
-			var userID, keyID, perms string
-			var enabled bool
-			var expiresAt *time.Time
-			err := s.Pool.QueryRow(ctx, `select user_id, id, coalesce(permissions,''), enabled, expires_at from apikey where key=$1 limit 1`, hash).
-				Scan(&userID, &keyID, &perms, &enabled, &expiresAt)
-			if err == nil && enabled && (expiresAt == nil || expiresAt.After(time.Now())) && userID != "" {
-				if u, err := s.Store.FindUserByID(ctx, userID); err == nil {
-					id = identity{User: u, APIKeyID: keyID, APIKeyPerm: parsePermissions(perms)}
+			keyAuth, status := s.consumeAPIKey(ctx, key)
+			switch status {
+			case apiKeyValid:
+				if u, err := s.Store.FindUserByID(ctx, keyAuth.UserID); err == nil {
+					if isBanActive(u) {
+						rejectBanned(w)
+						return
+					}
+					id = identity{User: u, APIKeyID: keyAuth.KeyID, APIKeyPerm: keyAuth.Permissions}
+					writeRateLimitHeaders(w, keyAuth.RateLimit, false)
 				}
+			case apiKeyRateLimited:
+				writeRateLimitHeaders(w, keyAuth.RateLimit, true)
+				httpx.WriteJSON(w, http.StatusTooManyRequests, httpx.NewError(http.StatusTooManyRequests, "Rate limit exceeded"))
+				return
+			case apiKeyBanned:
+				rejectBanned(w)
+				return
+			}
+		}
+
+		// Bearer session tokens (device flow, CLI, MCP).
+		if id.User == nil && bearer != "" {
+			if sess, user, err := s.Store.GetSession(ctx, bearer); err == nil {
+				if isBanActive(user) {
+					rejectBanned(w)
+					return
+				}
+				id = identity{User: user, Session: sess}
 			}
 		}
 
@@ -473,7 +500,29 @@ func (s *Server) loadIdentity(next http.Handler) http.Handler {
 			if c, err := r.Cookie(auth.CookieName); err == nil {
 				if token, ok := s.Auth.VerifyCookie(c.Value); ok {
 					if sess, user, err := s.Store.GetSession(ctx, token); err == nil {
-						id = identity{User: user, Session: sess}
+						if isBanActive(user) {
+							s.Auth.ClearCookie(w)
+							// Sign-in and sign-out still need to run so a
+							// banned caller can recover or clear the cookie.
+							if !strings.HasPrefix(r.URL.Path, "/api/auth/") {
+								rejectBanned(w)
+								return
+							}
+						} else {
+							id = identity{User: user, Session: sess}
+							// Sliding sessions: refresh activity and extend the
+							// expiry about once a day, like better-auth's updateAge.
+							if time.Since(sess.UpdatedAt) >= auth.SessionRefreshAge {
+								expires := time.Now().UTC().Add(auth.SessionLifetime)
+								if err := s.Store.RefreshSession(ctx, sess.ID, expires); err == nil {
+									sess.UpdatedAt = time.Now().UTC()
+									sess.ExpiresAt = expires
+									s.Auth.SetCookie(w, token, expires)
+								} else {
+									logErr("refresh session", err)
+								}
+							}
+						}
 					}
 				}
 			}
@@ -484,6 +533,137 @@ func (s *Server) loadIdentity(next http.Handler) http.Handler {
 		}
 		next.ServeHTTP(w, r.WithContext(ctx))
 	})
+}
+
+type apiKeyStatus int
+
+const (
+	apiKeyValid apiKeyStatus = iota
+	apiKeyInvalid
+	apiKeyRateLimited
+	apiKeyBanned
+)
+
+type apiKeyRateLimit struct {
+	Limit     int
+	Remaining int
+	ResetAt   time.Time
+}
+
+type apiKeyAuth struct {
+	KeyID       string
+	UserID      string
+	Permissions map[string][]string
+	RateLimit   *apiKeyRateLimit
+}
+
+// consumeAPIKey validates an API key, counts the request against its window
+// and returns the resolved owner. The update is conditional so concurrent
+// requests cannot exceed rate_limit_max.
+func (s *Server) consumeAPIKey(ctx context.Context, key string) (apiKeyAuth, apiKeyStatus) {
+	now := time.Now().UTC()
+	hash := auth.HashAPIKey(key)
+	var out apiKeyAuth
+
+	var perms string
+	var rateEnabled int
+	var rateMax, rateWindowMS, requestCount int
+	var windowStart *time.Time
+	err := s.Pool.QueryRow(ctx, `update apikey set
+			request_count = case
+				when coalesce(rate_limit_enabled,0)=0 then coalesce(request_count,0)
+				when rate_limit_window_start is null or (julianday($2)-julianday(rate_limit_window_start))*86400000 >= coalesce(rate_limit_time_window,60000)
+				then 1 else coalesce(request_count,0)+1 end,
+			rate_limit_window_start = case when coalesce(rate_limit_enabled,0)=1 and
+				(rate_limit_window_start is null or (julianday($2)-julianday(rate_limit_window_start))*86400000 >= coalesce(rate_limit_time_window,60000))
+				then $2 else rate_limit_window_start end,
+			last_request=$2, updated_at=$2
+		where key=$1
+			and coalesce(enabled,0)=1
+			and (expires_at is null or julianday(expires_at) > julianday($2))
+			and exists (
+				select 1 from "user" u
+				where u.id = coalesce(apikey.reference_id, apikey.user_id)
+					and (coalesce(u.banned,0)=0 or (u.ban_expires is not null and julianday(u.ban_expires) < julianday($2)))
+			)
+			and (coalesce(rate_limit_enabled,0)=0
+				or rate_limit_window_start is null
+				or coalesce(rate_limit_time_window,60000) <= 0
+				or (julianday($2)-julianday(rate_limit_window_start))*86400000 >= coalesce(rate_limit_time_window,60000)
+				or coalesce(request_count,0) < coalesce(rate_limit_max,10))
+		returning id, coalesce(reference_id,user_id), coalesce(permissions,''), coalesce(rate_limit_enabled,0),
+			coalesce(rate_limit_max,10), coalesce(rate_limit_time_window,60000), coalesce(request_count,0), rate_limit_window_start`,
+		hash, now).
+		Scan(&out.KeyID, &out.UserID, &perms, &rateEnabled, &rateMax, &rateWindowMS, &requestCount, &windowStart)
+	if err == nil {
+		out.Permissions = parsePermissions(perms)
+		if rateEnabled != 0 {
+			limit, remaining, resetAt, _ := apiKeyWindow(rateMax, time.Duration(rateWindowMS)*time.Millisecond, requestCount, windowStart, now)
+			out.RateLimit = &apiKeyRateLimit{Limit: limit, Remaining: remaining, ResetAt: resetAt}
+		}
+		return out, apiKeyValid
+	}
+
+	// The conditional update matched nothing: work out whether the key is
+	// unknown/expired/disabled, belongs to a banned user, or is rate limited.
+	var enabled, banned int
+	var expiresAt, banExpires *time.Time
+	err = s.Pool.QueryRow(ctx, `select coalesce(a.enabled,0), a.expires_at,
+			coalesce(a.rate_limit_enabled,0), coalesce(a.rate_limit_max,10),
+			coalesce(a.rate_limit_time_window,60000), coalesce(a.request_count,0),
+			a.rate_limit_window_start, coalesce(u.banned,0), u.ban_expires
+		from apikey a left join "user" u on u.id = coalesce(a.reference_id, a.user_id)
+		where a.key=$1`, hash).
+		Scan(&enabled, &expiresAt, &rateEnabled, &rateMax, &rateWindowMS, &requestCount, &windowStart, &banned, &banExpires)
+	if err != nil {
+		return out, apiKeyInvalid
+	}
+	if banned != 0 && (banExpires == nil || banExpires.After(now)) {
+		return out, apiKeyBanned
+	}
+	if enabled == 0 || (expiresAt != nil && !expiresAt.After(now)) {
+		return out, apiKeyInvalid
+	}
+	if rateEnabled != 0 {
+		limit, remaining, resetAt, active := apiKeyWindow(rateMax, time.Duration(rateWindowMS)*time.Millisecond, requestCount, windowStart, now)
+		if active && remaining <= 0 {
+			out.RateLimit = &apiKeyRateLimit{Limit: limit, Remaining: 0, ResetAt: resetAt}
+			return out, apiKeyRateLimited
+		}
+	}
+	return out, apiKeyInvalid
+}
+
+// apiKeyWindow returns the current window's limit, remaining requests and
+// reset time. active is false when the stored window has already elapsed.
+func apiKeyWindow(limit int, window time.Duration, count int, start *time.Time, now time.Time) (int, int, time.Time, bool) {
+	if limit < 0 {
+		limit = 0
+	}
+	if window <= 0 || start == nil || now.Sub(*start) >= window {
+		return limit, limit, now.Add(window), false
+	}
+	remaining := limit - count
+	if remaining < 0 {
+		remaining = 0
+	}
+	return limit, remaining, start.Add(window), true
+}
+
+func writeRateLimitHeaders(w http.ResponseWriter, rl *apiKeyRateLimit, limited bool) {
+	if rl == nil {
+		return
+	}
+	w.Header().Set("X-RateLimit-Limit", strconv.Itoa(rl.Limit))
+	w.Header().Set("X-RateLimit-Remaining", strconv.Itoa(rl.Remaining))
+	w.Header().Set("X-RateLimit-Reset", strconv.FormatInt(rl.ResetAt.Unix(), 10))
+	if limited {
+		secs := 1
+		if d := time.Until(rl.ResetAt); d > 0 {
+			secs = int((d + time.Second - 1) / time.Second)
+		}
+		w.Header().Set("Retry-After", strconv.Itoa(secs))
+	}
 }
 
 func (s *Server) requireIdentity(next http.Handler) http.Handler {
@@ -506,21 +686,260 @@ func (s *Server) requireUser(fn http.HandlerFunc) http.HandlerFunc {
 	}
 }
 
-func (s *Server) requireAdmin(next http.Handler) http.Handler {
+// requireUserSession rejects API-key callers, matching upstream's
+// requireUserSession for sensitive account and admin routes.
+func (s *Server) requireUserSession(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		u := userFrom(r.Context())
-		if u == nil {
+		id := identityFrom(r.Context())
+		if id.User == nil {
 			httpx.WriteJSON(w, 401, httpx.NewError(401, "Unauthorized").WithCode("UNAUTHORIZED"))
 			return
 		}
-		var isAdmin bool
-		_ = s.Pool.QueryRow(r.Context(), `select coalesce(role,'') like '%admin%' from "user" where id=$1`, u.ID).Scan(&isAdmin)
-		if !isAdmin {
-			httpx.WriteError(w, httpx.Forbidden("Instance admin access required"))
+		if id.APIKeyID != "" || id.Session == nil {
+			httpx.WriteJSON(w, 403, httpx.NewError(403, "A user session is required").WithCode("SESSION_REQUIRED"))
+			return
+		}
+		w.Header().Set("Cache-Control", "no-store")
+		next.ServeHTTP(w, r)
+	})
+}
+
+func (s *Server) requireAdmin(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		id := identityFrom(r.Context())
+		if id.User == nil {
+			httpx.WriteJSON(w, 401, httpx.NewError(401, "Unauthorized").WithCode("UNAUTHORIZED"))
+			return
+		}
+		// API keys inherit their owner's permissions upstream, but admin
+		// routes explicitly require a real user session.
+		if id.APIKeyID != "" || id.Session == nil {
+			httpx.WriteJSON(w, 403, httpx.NewError(403, "A user session is required").WithCode("SESSION_REQUIRED"))
+			return
+		}
+		required := requiredAdminPermissions(r.Method, r.URL.Path)
+		if ok, missing := s.allowedAdmin(r.Context(), id, required...); !ok {
+			perr := httpx.Forbidden("You don't have permission to do this.")
+			perr.MissingPermissions = missing
+			perr.Code = "INSTANCE_PERMISSION_REQUIRED"
+			httpx.WriteError(w, perr)
 			return
 		}
 		next.ServeHTTP(w, r)
 	})
+}
+
+// adminPermissionsByRoute mirrors the per-route instance permissions the
+// upstream admin API enforces. Unlisted admin routes stay restricted to the
+// built-in admin role.
+var adminPermissionsByRoute = map[string][]string{
+	"GET /api/admin/overview":           {"users:read", "workspaces:read", "audit:read", "system:read"},
+	"GET /api/admin/system":             {"system:read"},
+	"POST /api/admin/system/test-email": {"system:read"},
+	"GET /api/admin/settings":           {"instance:settings"},
+	"PATCH /api/admin/settings":         {"instance:settings"},
+
+	"GET /api/admin/users":                                  {"users:read"},
+	"POST /api/admin/users":                                 {"users:create"},
+	"PATCH /api/admin/users/{userId}":                       {"users:update"},
+	"DELETE /api/admin/users/{userId}":                      {"users:delete"},
+	"GET /api/admin/users/{userId}/sessions":                {"users:sessions"},
+	"DELETE /api/admin/users/{userId}/sessions":             {"users:sessions"},
+	"DELETE /api/admin/users/{userId}/sessions/{sessionId}": {"users:sessions"},
+	"GET /api/admin/users/{userId}/api-keys":                {"users:api_keys"},
+	"DELETE /api/admin/users/{userId}/api-keys/{apiKeyId}":  {"users:api_keys"},
+	"POST /api/admin/users/{userId}/deactivate":             {"users:disable"},
+	"POST /api/admin/users/{userId}/reactivate":             {"users:disable"},
+	"POST /api/admin/users/{userId}/password-reset-email":   {"users:credentials"},
+	"POST /api/admin/users/{userId}/verification-email":     {"users:credentials"},
+	"PUT /api/admin/users/{userId}/email-verified":          {"users:credentials"},
+	"PUT /api/admin/users/{userId}/avatar":                  {"users:update"},
+	"DELETE /api/admin/users/{userId}/avatar":               {"users:update"},
+
+	"GET /api/admin/workspaces":                                     {"workspaces:read"},
+	"GET /api/admin/workspaces/{workspaceId}/members":               {"workspaces:read"},
+	"GET /api/admin/workspaces/{workspaceId}/roles":                 {"workspaces:read"},
+	"POST /api/admin/workspaces/{workspaceId}/members":              {"workspaces:manage"},
+	"DELETE /api/admin/workspaces/{workspaceId}/members/{userId}":   {"workspaces:manage"},
+	"PUT /api/admin/workspaces/{workspaceId}/members/{userId}/role": {"workspaces:manage"},
+	"PUT /api/admin/workspaces/{workspaceId}/owner":                 {"workspaces:manage"},
+	"POST /api/admin/workspaces/{workspaceId}/archive":              {"workspaces:archive"},
+	"POST /api/admin/workspaces/{workspaceId}/restore":              {"workspaces:archive"},
+	"DELETE /api/admin/workspaces/{workspaceId}":                    {"workspaces:delete"},
+
+	"GET /api/admin/roles":             {"users:read"},
+	"POST /api/admin/roles":            {"roles:manage"},
+	"PUT /api/admin/roles/{roleId}":    {"roles:manage"},
+	"DELETE /api/admin/roles/{roleId}": {"roles:manage"},
+	"GET /api/admin/audit-log":         {"audit:read"},
+
+	"GET /api/admin/webhooks":                            {"instance:settings", "audit:read"},
+	"POST /api/admin/webhooks":                           {"instance:settings", "audit:read"},
+	"PUT /api/admin/webhooks/{webhookId}":                {"instance:settings", "audit:read"},
+	"DELETE /api/admin/webhooks/{webhookId}":             {"instance:settings", "audit:read"},
+	"POST /api/admin/webhooks/{webhookId}/rotate-secret": {"instance:settings", "audit:read"},
+	"GET /api/admin/webhooks/{webhookId}/deliveries":     {"instance:settings", "audit:read"},
+	"POST /api/admin/webhooks/{webhookId}/test":          {"instance:settings", "audit:read"},
+}
+
+// requiredAdminPermissions resolves the permissions for a concrete request
+// path. Middleware inside a mounted subrouter only sees the mount pattern, so
+// the registered route table is matched here instead.
+func requiredAdminPermissions(method, path string) []string {
+	if method == http.MethodHead {
+		method = http.MethodGet
+	}
+	path = strings.TrimSuffix(path, "/")
+	if path == "" {
+		path = "/"
+	}
+	for route, permissions := range adminPermissionsByRoute {
+		parts := strings.SplitN(route, " ", 2)
+		if len(parts) != 2 || parts[0] != method {
+			continue
+		}
+		if matchRoutePath(parts[1], path) {
+			return permissions
+		}
+	}
+	return nil
+}
+
+// matchRoutePath compares an admin route template such as
+// /api/admin/users/{userId}/sessions with a concrete request path.
+func matchRoutePath(pattern, path string) bool {
+	want := strings.Split(strings.Trim(pattern, "/"), "/")
+	got := strings.Split(strings.Trim(path, "/"), "/")
+	if len(want) != len(got) {
+		return false
+	}
+	for i, segment := range want {
+		if strings.HasPrefix(segment, "{") && strings.HasSuffix(segment, "}") {
+			continue
+		}
+		if segment != got[i] {
+			return false
+		}
+	}
+	return true
+}
+
+// allowedAdmin reports whether the identity holds every required instance
+// permission and returns the ones it lacks. The built-in admin role holds all
+// permissions; custom instance roles grant the permissions stored on their
+// instance_role row.
+func (s *Server) allowedAdmin(ctx context.Context, id identity, required ...string) (bool, []string) {
+	isAdmin, granted := s.instanceAccess(ctx, id.User)
+	if isAdmin {
+		return true, nil
+	}
+	if len(required) == 0 {
+		return false, nil
+	}
+	missing := make([]string, 0, len(required))
+	for _, permission := range required {
+		if !granted[permission] {
+			missing = append(missing, permission)
+		}
+	}
+	return len(missing) == 0, missing
+}
+
+// instanceAccess resolves the instance permissions of a user's stored role.
+func (s *Server) instanceAccess(ctx context.Context, u *auth.User) (bool, map[string]bool) {
+	granted := map[string]bool{}
+	if u == nil {
+		return false, granted
+	}
+	var custom []string
+	for _, name := range instanceRoleNames(u.Role) {
+		switch name {
+		case "admin":
+			return true, granted
+		case "user":
+			// Built-in role without instance permissions.
+		default:
+			custom = append(custom, name)
+		}
+	}
+	if len(custom) == 0 {
+		return false, granted
+	}
+	placeholders := make([]string, len(custom))
+	args := make([]any, len(custom))
+	for i, name := range custom {
+		placeholders[i] = "$" + strconv.Itoa(i+1)
+		args[i] = name
+	}
+	rows, err := s.Pool.Query(ctx, `select permissions from instance_role where name in (`+strings.Join(placeholders, ",")+`)`, args...)
+	if err != nil {
+		logErr("instance role permissions", err)
+		return false, granted
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var raw any
+		if err := rows.Scan(&raw); err != nil {
+			continue
+		}
+		for _, permission := range permissionList(raw) {
+			// roles:manage is reserved for the built-in admin role upstream.
+			if permission == "roles:manage" {
+				continue
+			}
+			granted[permission] = true
+		}
+	}
+	return false, granted
+}
+
+func instanceRoleNames(role *string) []string {
+	if role == nil {
+		return nil
+	}
+	seen := map[string]bool{}
+	var names []string
+	for _, part := range strings.Split(*role, ",") {
+		name := strings.TrimSpace(part)
+		if name == "" || seen[name] {
+			continue
+		}
+		seen[name] = true
+		names = append(names, name)
+	}
+	return names
+}
+
+func permissionList(v any) []string {
+	var raw []byte
+	switch x := v.(type) {
+	case json.RawMessage:
+		raw = x
+	case []byte:
+		raw = x
+	case string:
+		raw = []byte(x)
+	default:
+		return nil
+	}
+	var out []string
+	if err := json.Unmarshal(raw, &out); err != nil {
+		return nil
+	}
+	return out
+}
+
+// isBanActive matches upstream: a ban without an expiry is permanent, and an
+// expired ban no longer blocks the account.
+func isBanActive(u *auth.User) bool {
+	if u == nil || u.Banned == nil || !*u.Banned {
+		return false
+	}
+	return u.BanExpires == nil || u.BanExpires.After(time.Now())
+}
+
+func rejectBanned(w http.ResponseWriter) {
+	httpx.WriteJSON(w, 403, httpx.NewError(403, "Your account has been banned").WithCode("BANNED_USER"))
 }
 
 func (s *Server) handleUnsupportedIntegration(w http.ResponseWriter, r *http.Request) {
@@ -550,7 +969,7 @@ func logErr(where string, err error) {
 	if err == nil {
 		return
 	}
-	if errors.Is(err, dbx.ErrNoRows) {
+	if errors.Is(err, dbx.ErrNoRows) || errors.Is(err, auth.ErrNotFound) {
 		return
 	}
 	log.Printf("%s: %v", where, err)
